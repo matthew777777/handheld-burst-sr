@@ -1,0 +1,17 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D66: the products the guided filter needs: (G, C_R, C_B, var_R), (G*C_R, G*C_B, G*G, var_B).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "cd.glsl"
+layout(binding = 0) uniform sampler2D q0;
+layout(binding = 1) uniform sampler2D q1;
+layout(binding = 2, rgba32f) writeonly uniform image2D p0;
+layout(binding = 3, rgba32f) writeonly uniform image2D p1;
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= pc.W || t.y >= pc.rows) return;
+    vec4 a = texelFetch(q0, t, 0), b = texelFetch(q1, t, 0);
+    imageStore(p0, t, a);
+    imageStore(p1, t, vec4(a.x * a.y, a.x * a.z, a.x * a.x, b.x));
+}

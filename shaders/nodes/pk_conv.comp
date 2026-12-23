@@ -1,0 +1,33 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D82: 3x3 convolution, zero padding at the image (as torch padding = 1), stride 1 or 2, CH outputs per thread; mode 0 ReLU, 1 + residual.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
+#include "pk.glsl"
+layout(std430, binding = 0) readonly buffer I { float x[]; };
+layout(std430, binding = 1) writeonly buffer O { float y[]; };
+layout(std430, binding = 2) readonly buffer Wt { float w[]; };
+layout(std430, binding = 3) readonly buffer R { float res[]; };
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= pk.outW || o.y >= pk.outH) return;
+    float acc[CH];
+    for (int k = 0; k < CH; ++k) acc[k] = w[pk.b0 + k];
+    int gy0 = (pk.outY0 + o.y) * pk.stride - 1, gx0 = o.x * pk.stride - 1;
+    for (int ky = 0; ky < 3; ++ky) {
+        int gy = gy0 + ky;
+        if (gy < 0 || gy >= pk.inHg) continue;
+        int ly = clamp(gy - pk.inY0, 0, pk.inH - 1);
+        for (int kx = 0; kx < 3; ++kx) {
+            int gx = gx0 + kx;
+            if (gx < 0 || gx >= pk.inW) continue;
+            for (int c = 0; c < pk.cin; ++c) {
+                float v = x[(c * pk.inH + ly) * pk.inW + gx];
+                int wi = pk.w0 + (c * 3 + ky) * 3 + kx, ws = pk.cin * 9;
+                for (int k = 0; k < CH; ++k) acc[k] += w[wi + k * ws] * v;
+            }
+        }
+    }
+    int n = pk.outW * pk.outH, i = o.y * pk.outW + o.x;
+    for (int k = 0; k < CH; ++k) y[k * n + i] = pk.mode == 0 ? max(acc[k], 0.0) : acc[k] + res[k * n + i];
+}

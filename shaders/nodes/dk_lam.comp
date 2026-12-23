@@ -1,0 +1,18 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D82: lam_k = lamMax sigmoid(c_k + u_k + wr_k Rc / 8) per quad of the lam region (Rc = frames merged, mean of the quad's four raw pixels).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "dk.glsl"
+layout(std430, binding = 0) readonly buffer U { float u[]; };          // 3 planes, QW x qrows
+layout(std430, binding = 1) readonly buffer R { float Rc[]; };         // whole raw grid, RW x (H / s)
+layout(binding = 2, rgba32f) writeonly uniform image2D L;
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= pc.QW || t.y >= pc.qrows) return;
+    int gq = t.y + pc.qy0, n = pc.QW * pc.qrows, i = t.y * pc.QW + t.x, RH = pc.H / pc.s;
+    float r = 0.0;
+    for (int k = 0; k < 4; ++k) r += Rc[min(2 * gq + (k >> 1), RH - 1) * pc.RW + min(2 * t.x + (k & 1), pc.RW - 1)];
+    vec3 z = vec3(pc.c0, pc.c1, pc.c2) + vec3(u[i], u[n + i], u[2 * n + i]) + vec3(pc.wr0, pc.wr1, pc.wr2) * (0.25 * r / 8.0);
+    imageStore(L, t, vec4(pc.lamMax / (1.0 + exp(-z)), 0.0));
+}

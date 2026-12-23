@@ -1,0 +1,8 @@
+__pycache__/
+.venv/
+host/build/
+host/build-android/
+python/fixtures/data/
+python/fixtures/manifest.json
+output/
+.DS_Store

@@ -1,0 +1,17 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D66: guided filter coefficients A, B per colour difference from the box means; eps = strength x mean noise variance.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "cd.glsl"
+layout(binding = 0) uniform sampler2D m0;      // mean G, C_R, C_B, var_R
+layout(binding = 1) uniform sampler2D m1;      // mean G C_R, G C_B, G G, var_B
+layout(binding = 2, rgba32f) writeonly uniform image2D ab;   // A_R, B_R, A_B, B_B
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= pc.W || t.y >= pc.rows) return;
+    vec4 a = texelFetch(m0, t, 0), b = texelFetch(m1, t, 0);
+    float vG = b.z - a.x * a.x;
+    float AR = (b.x - a.x * a.y) / (vG + pc.strength * a.w), AB = (b.y - a.x * a.z) / (vG + pc.strength * b.w);
+    imageStore(ab, t, vec4(AR, a.y - AR * a.x, AB, a.z - AB * a.x));
+}

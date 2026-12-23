@@ -1,0 +1,30 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D82: m = ReLU(mid(a, nearest-up h)); kernel change (log 2.5 tanh, tanh, log 2.5 tanh of out(m)) and u = head(m) (the deblur head without
+// its frames-merged column). Output planes: log m11, m21, log m22, u0, u1, u2 over the half-resolution region.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
+#include "pk.glsl"
+layout(std430, binding = 0) readonly buffer A { float a[]; };          // CH planes, inW x inH (half resolution)
+layout(std430, binding = 1) readonly buffer Hh { float h[]; };         // CH planes, outW x outH (quarter resolution)
+layout(std430, binding = 2) readonly buffer Wt { float w[]; };
+layout(std430, binding = 3) writeonly buffer O { float mu[]; };        // 6 planes, inW x inH
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pk.inW || p.y >= pk.inH) return;
+    int n = pk.inW * pk.inH, i = p.y * pk.inW + p.x, nq = pk.outW * pk.outH;
+    int j = min(p.y >> 1, pk.outH - 1) * pk.outW + min(p.x >> 1, pk.outW - 1);
+    float m[CH];
+    for (int k = 0; k < CH; ++k) m[k] = w[pk.b0 + k];
+    for (int c = 0; c < CH; ++c) {
+        float va = a[c * n + i], vh = h[c * nq + j];
+        for (int k = 0; k < CH; ++k) m[k] += w[pk.w0 + k * 2 * CH + c] * va + w[pk.w0 + k * 2 * CH + CH + c] * vh;
+    }
+    for (int k = 0; k < CH; ++k) m[k] = max(m[k], 0.0);
+    for (int o = 0; o < 3; ++o) {
+        float z = w[pk.b1 + o], u = w[pk.b2 + o];
+        for (int k = 0; k < CH; ++k) z += w[pk.w1 + o * CH + k] * m[k], u += w[pk.w2 + o * CH + k] * m[k];
+        mu[o * n + i] = o == 1 ? tanh(z) : 0.91629073 * tanh(z);     // log 2.5
+        mu[(3 + o) * n + i] = u;
+    }
+}

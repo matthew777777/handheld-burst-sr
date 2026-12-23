@@ -1,0 +1,36 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D115, pass 2 of 2: the Gaussian along y and D59's edge-shift weight, one value per 2 x 2 raw px, only where the block's tile span
+// > 0.5 px (elsewhere 1). Rows sy .. sy + sh - 1 in steps of 2 px into batch layer oh, from its row `first` (bands).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
+#include "strip.glsl"
+#include "fm_grey.glsl"
+layout(binding = 0) uniform sampler2D refGrey;                      // rows from oy
+layout(binding = 1) uniform sampler2D H4;                           // rows from sy - 4, half size
+layout(binding = 2) uniform sampler2D H1;
+layout(std430, binding = 3) readonly buffer B { vec4 blk[]; };
+layout(binding = 4, r16f) writeonly uniform image2DArray E;         // rows from sy, half size
+const float SIGMA = 1.5, SCALE = 0.3, NOISE = 1.5, KS = 1.0 / (1.87935558 * 1.87935558), K[3] = float[3](1.0, 0.41111229, 0.02856550);
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy), nb = ivec2(pc.W, pc.H) >> 2;
+    if (t.x >= pc.W / 2 || t.y >= pc.sh / 2) return;
+    ivec2 c = 2 * t + ivec2(0, pc.sy), q = min(c >> 2, nb - 1);
+    float w = 1.0;
+    if (blk[pc.oh * nb.x * nb.y + q.y * nb.x + q.x].z > 0.5) {
+        vec4 a = vec4(0);
+        float by = 0.0;
+        for (int j = -2; j <= 2; ++j) {
+            float k = K[abs(j)] * KS;
+            a += k * texelFetch(H4, ivec2(t.x, t.y + 2 + j), 0), by += k * texelFetch(H1, ivec2(t.x, t.y + 2 + j), 0).x;
+        }
+        float r = length(vec2(a.x - a.z, 2.0 * a.y)), l1 = 0.5 * (a.x + a.z + r) + 1e-30, th = 0.5 * atan(2.0 * a.y, a.x - a.z);
+        float e = abs(cos(th) * a.w + sin(th) * by) / l1;
+        float aa = 0.25 * pc.a0 + 0.5 * pc.a1 + 0.25 * pc.a2, bb = 0.25 * pc.b0 + 0.5 * pc.b1 + 0.25 * pc.b2;
+        float g = texelFetch(refGrey, ivec2(c.x, clamp(c.y - pc.oy, 0, textureSize(refGrey, 0).y - 1)), 0).x;
+        float sd = sqrt(4.0 * max(aa * g + bb, 1e-12) * FIR_NOISE_GAIN / (l1 * 4.0 * 3.14159265 * SIGMA * SIGMA));
+        e = max(e - NOISE * sd, 0.0) * clamp((r / max(a.x + a.z, 1e-30) - 0.3) / 0.3, 0.0, 1.0);
+        w = exp(-(e / SCALE) * (e / SCALE));
+    }
+    imageStore(E, ivec3(t.x, t.y + pc.first, pc.oh), vec4(w));
+}

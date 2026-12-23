@@ -1,0 +1,33 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// D82: Y' = Y + lam . (D1, D2, D3) (lam bilinear from the quad grid, x burst share), kept in [3x3 min of Y - sd, 3x3 max + sd],
+// sd = sqrt(0.375 (a Y + b) / frames merged); every channel gets Y' - Y. In place.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "dk.glsl"
+layout(std430, binding = 0) buffer I { float rgb[]; };
+layout(binding = 1) uniform sampler2D Y;
+layout(binding = 2) uniform sampler2D T;
+layout(binding = 3) uniform sampler2D D1;
+layout(binding = 4) uniform sampler2D D2;
+layout(binding = 5) uniform sampler2D D3;
+layout(binding = 6) uniform sampler2D L;                               // linear, clamp
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= pc.W || t.y >= pc.rows) return;
+    vec2 r = (vec2(t.x, t.y + pc.y0) + 0.5) / float(pc.s) - 0.5;                    // raw coordinates (coords.out_to_raw)
+    vec2 q = (r - 0.5) * 0.5 - vec2(0.0, float(pc.qy0));
+    vec2 sh = texelFetch(T, t, 0).xy;
+    vec3 lam = textureLod(L, (q + 0.5) / vec2(pc.QW, pc.qrows), 0.0).xyz * sh.x;
+    float y = texelFetch(Y, t, 0).x, lo = y, hi = y;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            float v = texelFetch(Y, ivec2(clamp(t.x + dx, 0, pc.W - 1), rowL(t.y + dy)), 0).x;
+            lo = min(lo, v), hi = max(hi, v);
+        }
+    float sd = sqrt(max(0.375 * (pc.a * max(y, 0.0) + pc.b), 1e-12) / sh.y);
+    float o = y + lam.x * texelFetch(D1, t, 0).x + lam.y * texelFetch(D2, t, 0).x + lam.z * texelFetch(D3, t, 0).x;
+    float d = clamp(o, lo - sd, hi + sd) - y;
+    int i = 3 * (t.y * pc.W + t.x);
+    rgb[i] += d, rgb[i + 1] += d, rgb[i + 2] += d;
+}
