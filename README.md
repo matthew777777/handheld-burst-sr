@@ -3,6 +3,11 @@
 Takes a burst of RAW photos from a handheld camera and merges them into one cleaner, more detailed image, at the original size (1x) or
 twice the width and height (2x). The small hand shake between the frames is what makes the extra detail possible.
 
+![Rocks: one frame and the 2x merge of 16](assets/rocks_2x.png)
+
+*Handheld phone burst, a 200 x 200 pixel part of the sensor. Left: one frame, demosaiced and enlarged 2x (bicubic). Right:
+`./run.sh --scale 2` on all 16 frames, texture step included. Colours and brightness matched; shown at twice the 2x size.*
+
 This is an independent implementation of
 
 - *Handheld Multi-Frame Super-Resolution*, Wronski et al., SIGGRAPH 2019 ([arXiv:1905.03277](https://arxiv.org/abs/1905.03277))
