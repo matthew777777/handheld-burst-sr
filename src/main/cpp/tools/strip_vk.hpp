@@ -3,6 +3,7 @@
 // contribute are uploaded, so GPU memory depends on width, scale and strip height, not on the image height or the frame count
 // (except two bytes per uploaded RAW sample). Same maths as nodes N1, N6, N10 - N17, D44; shaders fm_*.comp.
 #pragma once
+#include <optional>
 #include <cstdlib>
 #include "../cpu/nodes.hpp"
 #include "gpu.hpp"
@@ -27,10 +28,12 @@ public:
     std::map<std::string, double> ms;
     double uploadMs = 0, waitMs = 0, allocMs = 0, readMs = 0, sinkMs = 0;
     int strips = 0;
+    StripPush push() const { return base; }
     bool context = true;                   // kernel law of D56; false = the plain threshold law (paper mode)
     bool fine = true;                      // D57-D59: 4 px block motion, its median, rejection across edges
     int chromaKernel = 0;                  // D77: R/B kernel exponent x (1 - code / 8); 4 = 1.4x wider than green
     bool exposureWeight = false;           // D72: a frame of other exposure counts by its noise (bit 16)
+    Image* netM = nullptr;                 // D122: kernel change of KernelNet, whole image at half resolution (pk_vk.hpp)
     bool phase = false;                    // D87: phase-locked coverage notch after fm_final (fm_phase.comp)
     bool guideBicubic = false;             // D88: robustness guides resampled bicubic, not Dodgson quadratic (bit 17)
     bool demosaic = true;                  // D60 / D61: demosaic of the reference where the burst is rejected, soft switch
@@ -43,7 +46,7 @@ public:
 
     // rows: strip height in RAW rows (even). tables: [3][2][L + 1].
     StripMerger(Gpu& gpu, const Push& p, const double black[4], double white, const std::vector<float>& tables, int frames, int rows)
-        : g(gpu), F(frames), rowsMax(std::min(rows & ~1, p.H)), seq(gpu.ctx, 1024, 512) {
+        : g(gpu), F(frames), rowsMax(std::min(rows & ~1, p.H)), seqs{Sequence(gpu.ctx, 1024, 512), Sequence(gpu.ctx, 1024, 512)} {
         base = {};
         base.W = p.W, base.H = p.H, base.NX = p.NX, base.NY = p.NY, base.T = p.T, base.S = p.S;
         base.gain = 1, base.kDetail = p.kDetail, base.kDenoise = p.kDenoise, base.dTh = p.dTh, base.dTr = p.dTr, base.rMax = p.rMax;
@@ -57,6 +60,7 @@ public:
     // rows, RGB) is called once per strip, top to bottom.
     void run(const std::function<const uint16_t*(int)>& frame, const std::vector<cpu::Img<float>>& flow, const std::vector<float>& gain,
              const std::function<void(int, int, const float*)>& sink) {
+        out_ = &sink;
         std::vector<float> v;                                  // all moving frames: x, y, span, 0 per tile
         for (int n = 1; n < F; ++n) {
             const auto& f = flow[(size_t)n - 1];
@@ -93,12 +97,13 @@ public:
             auto load = [&](Buf& b, int n, const StripPush& c) { Timer up(uploadMs); b->upload(frame(n) + (size_t)c.ry * row, (size_t)c.rh * row * 2); };
             if (F > 1) {
                 { Timer t(allocMs); allocate(movRows, mapRows, tall); }
-                load(raw[0], 0, p);
-                seq.begin(), recordReference(p), submit();
+                load(raw[(size_t)(cur * K)], 0, p);
+                seq().begin(), recordReference(p), kick();
                 for (int n = 1; n < F; n += K) {
-                    for (int k = 0; k < K && n + k < F; ++k) load(raw[(size_t)k], n + k, ps[(size_t)(n + k)]);
-                    seq.begin(), recordBatch(ps, n, std::min(K, F - n)), submit();
+                    for (int k = 0; k < K && n + k < F; ++k) load(raw[(size_t)(cur * K + k)], n + k, ps[(size_t)(n + k)]);
+                    seq().begin(), recordBatch(ps, n, std::min(K, F - n)), kick();
                 }
+                drain();
                 if (dump && !strips)
                     for (auto& [n, t] : {std::pair<const char*, Image*>{"mu1", mu1.get()}, {"sg1", sg1.get()}, {"m1", m1.get()}, {"terms", terms.get()}, {"mun", mun.get()}, {"z", z.get()}}) if (t) dump(n, *t);
                 if (cl) recordNeff(p);
@@ -108,30 +113,29 @@ public:
             for (int b = 0; b < nb; ++b) {
                 const int oy = p.oy + b * rowsMax;
                 StripPush c = strip(oy, std::min(rowsMax, p.oy + p.oh - oy), {}, {})[0];
-                load(rawF, 0, c);
-                seq.begin(), recordFinal(c, F > 1 ? b : -1, law(p, mixed(ps)).first, cl ? &p : nullptr), submit();
-                finishBand(c, F > 1 ? b : -1, sink);
+                load(rawF[cur], 0, c);
+                seq().begin(), recordFinal(c, F > 1 ? b : -1, law(p, mixed(ps)).first, cl ? &p : nullptr), done[cur] = Band{c, F > 1 ? b : -1}, kick();
                 ++strips;
             }
+            drain();
         }
         for (Tex* t : {&cq, &cD, &cE, &cW}) t->reset();
-        cRgb.reset(), cEv.reset(), cN.reset();
+        for (int s = 0; s < 2; ++s) cRgb[s].reset(), cEv[s].reset();
+        cN.reset();
     }
 
 private:
     static constexpr int kGreyBand = 512;                      // rows of the grey and edge scratch
     static constexpr int kBatch = 4;                           // most moving frames merged per dispatch (layers of the shaders)
     int batch() const { return sparse() ? 2 : kBatch; }
-    void submit() {
-        waitMs += seq.submitAndWait();
-        for (auto& [k, t] : seq.scopeTimes()) ms[k] += t;
-    }
-    void finishBand(const StripPush& c, int b, const std::function<void(int, int, const float*)>& sink) {
+    void submit() { seqs[cur].submit(), busy[cur] = true, drain(); }
+    void finishBand(const StripPush& c, int b, int s, const std::function<void(int, int, const float*)>& sink) {
         Timer rd(readMs);
         const size_t row = (size_t)base.W;
         const int oh = c.oh * base.S;
-        out.resize((size_t)rowsMax * base.S * base.W * base.S * 3);
-        rgb->download(out.data(), (size_t)oh * base.W * base.S * 12);
+        const float* px = static_cast<const float*>(rgb[s]->mapped());
+        if (px) rgb[s]->willRead(0, (size_t)oh * base.W * base.S * 12);
+        else out.resize((size_t)rowsMax * base.S * base.W * base.S * 3), rgb[s]->download(out.data(), (size_t)oh * base.W * base.S * 12), px = out.data();
         if (rcOut && b >= 0) {
             const bool half = sparse();                        // one value per quad
             const size_t w4 = half ? row / 2 : (row + 3) & ~(size_t)3;
@@ -146,18 +150,18 @@ private:
         if (sfOut && demosaic && !phase) {                      // D92: fm_final wrote the single-frame image into DW (rgb, 0)
             const size_t ow = (size_t)base.W * base.S, n = (size_t)oh * ow;
             std::vector<float> t(4 * n);
-            DW->download(t.data(), t.size() * 4), sfOut->resize((size_t)base.H * base.S * ow * 3);
+            DW[s]->download(t.data(), t.size() * 4), sfOut->resize((size_t)base.H * base.S * ow * 3);
             float* d = &(*sfOut)[(size_t)c.oy * base.S * ow * 3];
             for (size_t i = 0; i < n; ++i) d[3 * i] = t[4 * i], d[3 * i + 1] = t[4 * i + 1], d[3 * i + 2] = t[4 * i + 2];
         }
-        if (cRgb) {                                            // D112
+        if (cRgb[s]) {                                            // D112
             const size_t n = (size_t)c.oh * base.W * 3, e = (size_t)(c.oh / 2) * (row / 2) * 2;
             cleanOut->v.resize((size_t)base.H * base.W * 3), evidenceOut->resize((size_t)(base.H / 2) * (row / 2) * 2);
-            cleanOut->get(*cRgb, (size_t)c.oy * base.W * 3, n), cEv->download(&(*evidenceOut)[(size_t)(c.oy / 2) * (row / 2) * 2], e * 4);
+            cleanOut->get(*cRgb[s], (size_t)c.oy * base.W * 3, n), cEv[s]->download(&(*evidenceOut)[(size_t)(c.oy / 2) * (row / 2) * 2], e * 4);
         }
         rd.stop();
         Timer sk(sinkMs);
-        sink(c.oy * base.S, oh, out.data());
+        sink(c.oy * base.S, oh, px);
     }
     using Buf = std::unique_ptr<Buffer>;
     using Tex = std::unique_ptr<Image>;
@@ -171,15 +175,31 @@ private:
     };
     Gpu& g;
     int F, rowsMax;
-    Sequence seq;
+    // Speed: two sequences take turns. While the GPU works on one, the CPU loads the RAW of the next or converts the band before;
+    // `cur` picks the sequence and its own copy of every buffer the CPU touches. Order on the queue is unchanged, so are the results.
+    Sequence seqs[2];
+    struct Band { StripPush c; int b = -1; };
+    std::optional<Band> done[2];                               // a finished-image band the sequence is working on
+    bool busy[2] = {};
+    int cur = 0;
+    const std::function<void(int, int, const float*)>* out_ = nullptr;
+    Sequence& seq() { return seqs[cur]; }
+    void collect(int s) {
+        if (!busy[s]) return;
+        busy[s] = false, waitMs += seqs[s].wait();
+        for (auto& [k, t] : seqs[s].scopeTimes()) ms[k] += t;
+        if (done[s]) { Band d = *done[s]; done[s].reset(), finishBand(d.c, d.b, s, *out_); }
+    }
+    void kick() { seqs[cur].submit(), busy[cur] = true, cur ^= 1, collect(cur); }
+    void drain() { collect(cur), collect(cur ^ 1); }           // the older one first
     StripPush base;
     std::vector<float> out;
-    Buf tab, Ru, rgb, V, DW, fl, blkRaw, blk, rawF;
+    Buf tab, Ru, rgb[2], V, DW[2], fl, blkRaw, blk, rawF[2];
     std::vector<Buf> raw, info, A, Rc;                         // raw: per layer of a batch; info: layer -> frame, region, gain; A, Rc: sums per band
-    Buf none, cRgb, cEv, cN;
+    Buf none, cRgb[2], cEv[2], cN;
     Tex cq, cx, cy, cPr, cTmp, cT[2], cV[2], cP[2], cErr[2], cD, cE, cW;     // D112
     double neff = 1;
-    Tex fq, fz, fom, tabT, mu1, sg1, m1, terms, q, z, om, mun, R, r, rK, rHV, rG, E, sep, stab, sgn, gtmp, g1, gn, eW, eH4, eH1;
+    Tex blkR, blkT, fq, fz, fom, tabT, mu1, sg1, m1, terms, q, z, om, mun, R, r, rK, rHV, rG, E, sep, stab, sgn, gtmp, g1, gn, eW, eH4, eH1;
 
     static int even(int v) { return v & ~1; }
     bool clean() const { return cleanOut && evidenceOut && demosaic && F > 2 && sparse(); }
@@ -217,7 +237,7 @@ private:
         const int W = base.W, QW = W / 2, K = std::min(batch(), F - 1);
         const bool half = sparse();                            // D116: maps per quad
         auto tex = [&](int w, int h, VkFormat f, const char* n) { return g.img(w, std::max(h, 1), f, n); };
-        const VkFormat u16x4 = VK_FORMAT_R16G16B16A16_UNORM, f16x4 = VK_FORMAT_R16G16B16A16_SFLOAT, f32 = VK_FORMAT_R32_SFLOAT, f32x4 = VK_FORMAT_R32G32B32A32_SFLOAT;
+        const VkFormat u16x4 = VK_FORMAT_R16G16B16A16_UNORM, f16x4 = VK_FORMAT_R16G16B16A16_SFLOAT, f32 = VK_FORMAT_R32_SFLOAT, f16 = VK_FORMAT_R16_SFLOAT, f32x4 = VK_FORMAT_R32G32B32A32_SFLOAT;
         mu1 = tex(QW, rows / 2, u16x4, "fm mu1"), sg1 = tex(QW, rows / 2, f16x4, "fm sg1");
         if (half) tabT = tex((int)(tab->bytes() / 24), 3, VK_FORMAT_R16G16_SFLOAT, "fm table");
         else m1 = tex(W, mapRows, u16x4, "fm m1"), terms = tex(W, mapRows, f16x4, "fm terms"), sep = tex(W, mapRows, f16x4, "fm ref std"), stab = tex(W, mapRows, f16x4, "fm noise std");
@@ -227,11 +247,12 @@ private:
         else R = g.img((W + 3) / 4, mapRows, VK_FORMAT_R32G32B32A32_UINT, "fm R", K), r = tex((W + 3) / 4, rowsMax, VK_FORMAT_R32G32B32A32_UINT, "fm r");
         for (int n = 1; n < F; n += K) info.push_back(g.buf(4 * kBatch, "fm info"));
         const size_t nb = (size_t)(W / 4) * (base.H / 4) * K * 4;
-        if (fine) blkRaw = g.buf(nb, "fm blocks raw"), blk = g.buf(nb, "fm blocks");
+        if (half) blkR = tex(W / 4, base.H / 4, f32x4, "fm blocks raw"), blkT = g.img(W / 4, base.H / 4, f32x4, "fm blocks", K);
+        else if (fine) blkRaw = g.buf(nb, "fm blocks raw"), blk = g.buf(nb, "fm blocks");
         E = half ? g.img(QW, mapRows / 2, VK_FORMAT_R16_SFLOAT, "fm edge weight", K) : g.img(W, std::max(rowsMax, 1), VK_FORMAT_R16_SFLOAT, "fm edge weight", K);
         if (fine) {
-            gtmp = tex(QW, std::min(rows, kGreyBand) / 2 + 6, f32x4, "fm grey tmp"), g1 = tex(W, rows, f32, "fm ref grey"), gn = tex(W, rows, f32, "fm moving grey");
-            if (half) eH4 = tex(QW, kGreyBand / 2 + 4, f32x4, "fm edge sums"), eH1 = tex(QW, kGreyBand / 2 + 4, f32, "fm edge sums 2");
+            gtmp = tex(QW, std::min(rows, kGreyBand) / 2 + 6, f16x4, "fm grey tmp"), g1 = tex(W, rows, f16, "fm ref grey"), gn = tex(W, rows, f16, "fm moving grey");
+            if (half) eH4 = tex(QW, kGreyBand / 2 + 16, f16x4, "fm edge sums"), eH1 = tex(QW, kGreyBand / 2 + 16, VK_FORMAT_R16G16_SFLOAT, "fm edge sums 2");
             else eH4 = tex(W, rowsMax + 8, f32x4, "fm edge sums"), eH1 = tex(W, rowsMax + 8, f32, "fm edge sums 2"), eW = tex(W, rowsMax + 10, f32, "fm edge warped grey");
         }
         if (clean()) {
@@ -241,27 +262,27 @@ private:
             for (int i = 0; i < 2; ++i) cT[i] = tex(hw, hh, f32x4, "cl tensor"), cV[i] = tex(hw, hh, rg32, "cl motion"), cP[i] = tex(hw, hh, rg32, "cl step"), cErr[i] = tex(QW, qh, rg16, "cl misfit");
             cD = tex(QW, qh, f16x4, "cl sum"), cE = tex(QW, qh, f16x4, "cl evidence"), cW = tex(QW, qh, f32, "cl weights"), cN = g.buf((size_t)(W / 16) * (tall / 16 + 1), "cl neff");
         }
-        for (int k = 0; k < K; ++k) raw.push_back(g.buf((size_t)rows * W / 2, "fm raw"));
+        for (int k = 0; k < 2 * K; ++k) raw.push_back(g.buf((size_t)rows * W / 2, "fm raw"));
         const size_t N = (size_t)rowsMax * W;
         for (int b = 0; b < (tall + rowsMax - 1) / rowsMax; ++b)
-            A.push_back(g.buf(3 * N * base.S * base.S, "fm sums")), Rc.push_back(g.buf(half ? N / 4 : (size_t)rowsMax * ((W + 3) & ~3), "fm Rc"));
+            A.push_back(g.buf(3 * N * base.S * base.S, "fm sums")), Rc.push_back(g.buf(half ? N / 4 : (size_t)rowsMax * ((W + 3) & ~3), "fm Rc", true));
         Ru = g.buf(half ? 4 : (size_t)rowsMax * ((W + 3) & ~3), "fm Ru");
     }
     void release() {                                           // the per-frame maps: the last region has its sums
         for (Tex* t : {&tabT, &mu1, &sg1, &m1, &terms, &q, &om, &z, &mun, &sgn, &R, &r, &E, &sep, &stab, &gtmp, &g1, &gn, &eW, &eH4, &eH1, &cx, &cy, &cPr, &cTmp, &cT[0], &cT[1], &cV[0], &cV[1], &cP[0], &cP[1], &cErr[0], &cErr[1]}) t->reset();
-        raw.clear(), blkRaw.reset(), blk.reset();
+        raw.clear(), blkRaw.reset(), blk.reset(), blkR.reset(), blkT.reset();
     }
     void allocateFinal(int rows) {
-        if (rawF) return;
+        if (rawF[0]) return;
         const int W = base.W, QW = W / 2;
         const VkFormat f32 = VK_FORMAT_R32_SFLOAT;
         fq = g.img(QW, rows / 2, VK_FORMAT_R16G16B16A16_UNORM, "fm final quads"), fz = g.img(QW, rows / 2, f32, "fm final z"), fom = g.img(QW, rows / 2, VK_FORMAT_R16G16B16A16_SFLOAT, "fm final omega");
         if (demosaic) rK = g.img(W, rows, f32, "fm ref levelled"), rHV = g.img(W, rows, VK_FORMAT_R32G32B32A32_SFLOAT, "fm ref green estimates"), rG = g.img(W, rows, f32, "fm ref green");
         const size_t O = (size_t)rowsMax * W * base.S * base.S;
-        rgb = g.buf(3 * O, "fm rgb"), V = g.buf(phase ? 3 * O : 4, "fm merged"), DW = g.buf(phase || sfOut ? 4 * O : 4, "fm weights");
-        rawF = g.buf((size_t)rows * W / 2, "fm final raw");
+        V = g.buf(phase ? 3 * O : 4, "fm merged");
+        for (int s = 0; s < 2; ++s) rgb[s] = g.buf(3 * O, "fm rgb", true), DW[s] = g.buf(phase || sfOut ? 4 * O : 4, "fm weights"), rawF[s] = g.buf((size_t)rows * W / 2, "fm final raw");
         if (F == 1) none = g.buf(3 * O, "fm no sums");         // full size: Mali reads the sums ahead of the test that skips them
-        if (clean()) cRgb = g.buf(3 * (size_t)rowsMax * W, "cl rgb"), cEv = g.buf((size_t)rowsMax / 2 * QW * 2, "cl evidence out");
+        for (int s = 0; s < 2 && clean(); ++s) cRgb[s] = g.buf(3 * (size_t)rowsMax * W, "cl rgb", true), cEv[s] = g.buf((size_t)rowsMax / 2 * QW * 2, "cl evidence out", true);
     }
     bool mixed(const std::vector<StripPush>& ps) const {       // D114: a frame of another exposure (its D72 factor counts); 1x only, no gain at 2x
         bool m = false;
@@ -273,10 +294,10 @@ private:
     static Res nr(const Tex& t, int layer = -1) { return {t.get(), Res::kNearest, layer}; }
     static Res li(const Tex& t, int layer = -1) { return {t.get(), Res::kLinear, layer}; }
     void pass(const char* scope, const char* sh, const std::vector<Res>& b, const StripPush& p, int w, int h, bool barrier = true) {
-        seq.beginScope(scope);
-        seq.dispatch(g.pipe(sh, b, sizeof(StripPush)), b, &p, (uint32_t)(w + 7) / 8, (uint32_t)(h + 7) / 8);
-        seq.endScope();
-        if (barrier) seq.barrier();
+        seq().beginScope(scope);
+        seq().dispatch(g.pipe(sh, b, sizeof(StripPush)), b, &p, (uint32_t)(w + 7) / 8, (uint32_t)(h + 7) / 8);
+        seq().endScope();
+        if (barrier) seq().barrier();
     }
     void grey(const char* first, Res quads, const Tex& to, StripPush p) {   // half-band filtered grey of the region, in bands
         for (int y = 0; y < p.rh; y += kGreyBand) {
@@ -287,7 +308,7 @@ private:
     }
     void recordReference(const StripPush& p) {
         const int W = p.W, QW = W / 2;
-        pass("front", "fm_front", {raw[0].get(), st(q, 0), st(z)}, p, QW, p.rh / 2);
+        pass("front", "fm_front", {raw[(size_t)(cur * std::min(batch(), F - 1))].get(), st(q, 0), st(z)}, p, QW, p.rh / 2);
         if (fine) {                                             // D59: full-resolution grey of the reference region
             grey("fm_greyx_ref", nr(q, 0), g1, p);              // the reference borrows layer 0 of the moving frames' quads
         }
@@ -305,7 +326,7 @@ private:
                 pass("clean", "cl_win", {nr(cTmp), st(cT[s])}, c, hw, hh);
             }
         }
-        seq.end();
+        seq().end();
     }
     void recordClean(StripPush c, int refRow, int k) {          // D112: frame in layer k of the batch joins the clean mosaic (cl.glsl)
         const int QW = c.W / 2, hw = (c.W + 2) / 4, hh = (c.sh + 2) / 4;
@@ -314,19 +335,19 @@ private:
         for (int it = 0; it < 4; ++it) {                       // windows of 3 and 1.2 quad px, two steps each
             const Tex &from = cV[(it + 1) & 1], &to = cV[it & 1];
             c.T = it / 2, c.first = it;
-            pass("clean motion", "cl_grad", {li(q, k), nr(cq), nr(cx), nr(cy), nr(from), blk.get(), st(cP[0])}, c, hw, hh);
+            pass("clean motion", "cl_grad", {li(q, k), nr(cq), nr(cx), nr(cy), nr(from), nr(blkT), st(cP[0])}, c, hw, hh);
             pass("clean motion", "cl_pqx", {nr(cP[0]), st(cP[1])}, c, hw, hh);
-            pass("clean motion", "cl_step", {nr(cP[1]), nr(cT[c.T]), nr(from), blk.get(), st(to)}, c, hw, hh);
+            pass("clean motion", "cl_step", {nr(cP[1]), nr(cT[c.T]), nr(from), nr(blkT), st(to)}, c, hw, hh);
         }
-        pass("clean misfit", "cl_err", {li(q, k), nr(cq), nr(cT[1]), nr(cV[1]), blk.get(), st(cErr[0])}, c, QW, c.sh / 2);
+        pass("clean misfit", "cl_err", {li(q, k), nr(cq), nr(cT[1]), nr(cV[1]), nr(blkT), st(cErr[0])}, c, QW, c.sh / 2);
         pass("clean misfit", "cl_errx", {nr(cErr[0]), st(cErr[1])}, c, QW, c.sh / 2);
         c.first = firstFrame;
-        pass("clean sum", "cl_sum", {li(q, k), nr(cq), nr(cErr[1]), nr(cV[1]), blk.get(), st(cD), st(cE), st(cW)}, c, QW, c.sh / 2);
+        pass("clean sum", "cl_sum", {li(q, k), nr(cq), nr(cErr[1]), nr(cV[1]), nr(blkT), st(cD), st(cE), st(cW)}, c, QW, c.sh / 2);
     }
     void recordNeff(const StripPush& p) {
-        seq.begin();
+        seq().begin();
         pass("clean sum", "cl_neff", {nr(cE), nr(cW), cN.get()}, p, p.W / 16, p.oh / 16);
-        seq.end(), submit();
+        seq().end(), submit();
         std::vector<float> v((size_t)(p.W / 16) * (p.oh / 16));
         if (v.empty()) { neff = 1; return; }
         cN->download(v.data(), v.size() * 4);
@@ -343,7 +364,7 @@ private:
             for (int k = 0; k < K; ++k, ++n) {
                 const StripPush& c = ps[(size_t)n];
                 inf[4 * (size_t)k] = fine ? (float)k : (float)(n - 1), inf[4 * (size_t)k + 1] = (float)(c.ry / 2), inf[4 * (size_t)k + 2] = (float)(c.rh / 2), inf[4 * (size_t)k + 3] = 1 / c.gain;
-                pass("front", "fm_front", {raw[(size_t)k].get(), st(q, k), st(z)}, c, QW, c.rh / 2);
+                pass("front", "fm_front", {raw[(size_t)(cur * std::min(this->batch(), F - 1) + k)].get(), st(q, k), st(z)}, c, QW, c.rh / 2);
                 pass("omega", "fm_omega", {nr(z), st(om, k)}, law(c, mix), QW, c.rh / 2, false);
                 pass("mean", "fm_mean", {li(q, k), st(mun)}, c, QW, c.rh / 2);
                 if (fine) {                                    // D59: the moving frame's own local std
@@ -358,20 +379,21 @@ private:
                     f.oy = p.ry, f.oh = k;
                     const int y0 = std::max(c.sy / 4 - 2, 0), y1 = std::min((c.sy + c.sh) / 4 + 2, p.H / 4 - 1);
                     if (sparse())
-                        pass("fine motion", "fm_fine3", {nr(g1), li(gn), fl.get(), blkRaw.get()}, f, W / 4, y1 - (y0 & ~3) + 1);
+                        pass("fine motion", "fm_fine3", {nr(g1), li(gn), fl.get(), st(blkR)}, f, W / 4, y1 - (y0 & ~3) + 1);
                     else if (p.T == 16 && !std::getenv("MFSRV2_FINE_V1"))  // speed: shared-memory window costs, 2 x 2 tiles per group
                         pass("fine motion", "fm_fine2", {nr(g1), li(gn), fl.get(), blkRaw.get()}, f, W / 4, y1 - (y0 & ~3) + 1);
                     else
                         pass("fine motion", "fm_fine", {nr(g1), li(gn), fl.get(), blkRaw.get()}, f, W / 4, y1 - y0 + 1);
-                    pass("fine motion", "fm_fmed", {blkRaw.get(), blk.get()}, f, W / 4, y1 - y0 + 1);
+                    if (sparse()) pass("fine motion", "fm_fmed", {nr(blkR), st(blkT, k)}, f, W / 4, y1 - y0 + 1);
+                    else pass("fine motion", "fm_fmed_buf", {blkRaw.get(), blk.get()}, f, W / 4, y1 - y0 + 1);
                     if (clean()) recordClean(c, p.ry, k);
                     StripPush e = f;
                     if (!sparse()) e.sy = p.oy, e.sh = p.oh;   // the sparse weight covers the map rows
                     if (sparse()) {
                         for (int y = 0; y < c.sh; y += kGreyBand) {
                             e.sy = c.sy + y, e.sh = std::min(kGreyBand, c.sh - y), e.first = y / 2;
-                            pass("edge", "fm_edge2h", {nr(g1), li(gn), blk.get(), st(eH4), st(eH1)}, e, (W / 2 + 31) / 32 * 8, (e.sh / 2 + 4) * 8);
-                            pass("edge", "fm_edge2v", {nr(g1), nr(eH4), nr(eH1), blk.get(), st(E, -1)}, e, W / 2, e.sh / 2);
+                            pass("edge", "fm_edge2h", {nr(g1), li(gn), nr(blkT), st(eH4), st(eH1)}, e, (W / 2 + 31) / 32 * 8, (e.sh / 2 + 16) * 8);
+                            pass("edge", "fm_edge2v", {nr(g1), nr(eH4), nr(eH1), nr(blkT), st(E, -1)}, e, W / 2, e.sh / 2);
                         }
                     } else if (std::getenv("MFSRV2_EDGE_V1"))
                         pass("edge", "fm_edgefull", {nr(g1), li(gn), blk.get(), st(E, -1)}, e, W, p.oh);
@@ -385,7 +407,7 @@ private:
                 if (sparse()) {
                     StripPush c2 = cr;
                     c2.oy = p.ry;                              // first row of the reference maps
-                    pass("robust", "fm_robust2", {nr(mu1), nr(sg1), li(tabT), li(mun), li(sgn), blk.get(), st(R, k)}, c2, QW, c.sh / 2);
+                    pass("robust", "fm_robust2", {nr(mu1), nr(sg1), li(tabT), li(mun), li(sgn), nr(blkT), st(R, k)}, c2, QW, c.sh / 2);
                 } else
                 pass("robust", "fm_robust", {nr(m1), nr(terms), li(mun), fine ? blk.get() : fl.get(), st(R, k), nr(sep), nr(stab), li(fine ? sgn : mun)}, cr, (W + 3) / 4 * 4, c.sh);
             }
@@ -400,19 +422,26 @@ private:
                 else pass("erode", (c.opening & 255) ? "fm_rfinal_open" : "fm_rfinal", {nr(R), st(r), Rc[(size_t)b].get(), nr(E), fine ? blk.get() : fl.get(), Ru.get()}, c, (W + 3) / 4, c.oh);
                 bool longs = false;                                // D113: other exposures count by their noise in Rc too
                 for (int k = 0; k < K; ++k) longs |= std::abs(inf[4 * (size_t)k + 3] - 1.0f) > 0.05f * inf[4 * (size_t)k + 3];
-                std::vector<Res> mr{nr(q), li(om), nr(r), fine ? blk.get() : fl.get(), info[(size_t)batch].get(), A[(size_t)b].get()};
-                if (longs && exposureWeight && !std::getenv("MFSRV2_NO_LONG_COUNT")) mr.push_back(Rc[(size_t)b].get()), pass("merge", "fm_accum_long", mr, c, (OW + 1) / 2, OH);
-                else pass("merge", "fm_accum", mr, c, (OW + 1) / 2, OH);
+                const std::string dense = sparse() ? "" : "_buf";       // the block table as a texture or a buffer
+                std::vector<Res> mr{nr(q), li(om), nr(r), sparse() ? nr(blkT) : Res(fine ? blk.get() : fl.get()), info[(size_t)batch].get(), A[(size_t)b].get()};
+                if (longs && exposureWeight && !std::getenv("MFSRV2_NO_LONG_COUNT")) {
+                    mr.push_back(Rc[(size_t)b].get());
+                    if (netM) mr.push_back(Res{netM, Res::kLinear});
+                    pass("merge", ((netM ? "fm_accum_long_net" : "fm_accum_long") + dense).c_str(), mr, c, (OW + 1) / 2, OH);
+                } else {
+                    if (netM) mr.push_back(Res{netM, Res::kLinear});
+                    pass("merge", ((netM ? "fm_accum_net" : "fm_accum") + dense).c_str(), mr, c, (OW + 1) / 2, OH);
+                }
             }
         }
-        seq.end();
+        seq().end();
     }
     void recordFinal(const StripPush& p, int band, int lawCode, const StripPush* region = nullptr) {    // band: of the sums, -1 = no moving frame
         const int W = p.W, QW = W / 2, OW = W * p.S, OH = p.oh * p.S;
         Buffer *rc = band < 0 ? none.get() : Rc[(size_t)band].get(), *a = band < 0 ? none.get() : A[(size_t)band].get(), *ru = band < 0 ? none.get() : Ru.get();
         StripPush l = p;
         l.first = lawCode;
-        pass("front", "fm_front", {rawF.get(), st(fq), st(fz)}, p, QW, p.rh / 2);
+        pass("front", "fm_front", {rawF[cur].get(), st(fq), st(fz)}, p, QW, p.rh / 2);
         pass("omega", "fm_omega", {nr(fz), st(fom)}, l, QW, p.rh / 2);
         if (demosaic) {                                         // D60: green plane of the reference region
             pass("demosaic", "fm_green1", {nr(fq), st(rK)}, p, W, p.rh);
@@ -420,10 +449,12 @@ private:
             pass("demosaic", "fm_green3", {nr(rK), nr(rHV), st(rG)}, p, W, p.rh);
         }
         if (phase) {                                            // D87: phase-locked coverage notch
-            pass("final", "fm_final", {nr(fq), li(fom), rc, a, V.get(), nr(demosaic ? rG : fq), DW.get(), ru}, p, OW, OH);
-            pass("final", "fm_phase", {V.get(), DW.get(), rgb.get()}, p, OW, OH);
-        } else
-            pass("final", "fm_final", {nr(fq), li(fom), rc, a, rgb.get(), nr(demosaic ? rG : fq), DW.get(), ru}, p, OW, OH);
+            pass("final", "fm_final", {nr(fq), li(fom), rc, a, V.get(), nr(demosaic ? rG : fq), DW[cur].get(), ru}, p, OW, OH);
+            pass("final", "fm_phase", {V.get(), DW[cur].get(), rgb[cur].get()}, p, OW, OH);
+        } else if (netM && band >= 0)
+            pass("final", "fm_final_net", {nr(fq), li(fom), rc, a, rgb[cur].get(), nr(demosaic ? rG : fq), DW[cur].get(), ru, Res{netM, Res::kLinear}}, p, OW, OH);
+        else
+            pass("final", "fm_final", {nr(fq), li(fom), rc, a, rgb[cur].get(), nr(demosaic ? rG : fq), DW[cur].get(), ru}, p, OW, OH);
         if (region) {                                           // D112: the clean mosaic through the same single-frame reconstruction
             StripPush c = p, e = p;
             c.sy = region->sy, c.sh = region->sh;
@@ -436,11 +467,11 @@ private:
             pass("clean image", "fm_green1", {nr(fq), st(rK)}, l, W, p.rh);
             pass("clean image", "fm_green2", {nr(rK), st(rHV)}, l, W, p.rh);
             pass("clean image", "fm_green3", {nr(rK), nr(rHV), st(rG)}, l, W, p.rh);
-            pass("clean image", "fm_final", {nr(fq), li(fom), rc, a, cRgb.get(), nr(rG), DW.get(), ru}, l, W, p.oh);
+            pass("clean image", "fm_final", {nr(fq), li(fom), rc, a, cRgb[cur].get(), nr(rG), DW[cur].get(), ru}, l, W, p.oh);
             e.sy = region->sy, e.sh = region->sh, e.frame = F - 1;
-            pass("clean image", "cl_out", {nr(cE), cEv.get()}, e, QW, p.oh / 2);
+            pass("clean image", "cl_out", {nr(cE), cEv[cur].get()}, e, QW, p.oh / 2);
         }
-        seq.end();
+        seq().end();
     }
 };
 

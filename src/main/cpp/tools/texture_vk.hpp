@@ -32,7 +32,7 @@ public:
         p.colour = k.colour, p.detail = k.detail, p.rel = k.rel, p.sds = k.sds, p.checker = k.checker, p.floorShare = k.floorShare;
         auto tex = [&](const char* n) { return g.img(OW, maxRows, VK_FORMAT_R32G32B32A32_SFLOAT, n); };
         auto t0 = tex("tx t0"), t1 = tex("tx t1"), t2 = tex("tx t2");
-        auto was = g.buf((size_t)maxRows * OW * 3, "tx before"), io = g.buf((size_t)maxRows * OW * 3, "tx rgb"), rc = g.buf((size_t)(maxRows / s + 1) * (OW / s), "tx Rc");
+        auto was = g.buf((size_t)maxRows * OW * 3, "tx before"), io = g.buf((size_t)maxRows * OW * 3, "tx rgb", true), rc = g.buf((size_t)(maxRows / s + 1) * (OW / s), "tx Rc");
         const size_t row = (size_t)OW * 3;
         std::vector<uint16_t> keep(halo * row), next;           // rows above the strip before this step
         for (int c0 = 0; c0 < OH; c0 += kStrip) {

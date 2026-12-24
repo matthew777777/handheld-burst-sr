@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Context, pipelines by shader name (workgroup size 8 x 8 where the shader leaves it open) and FP32 buffers.
 #pragma once
+#include <chrono>
 #include <cstring>
 #include "../framework/compute.hpp"
 #include "../mfsrv2_params.hpp"
@@ -16,9 +17,21 @@ struct Gpu {
     std::string spv;
     std::map<std::string, std::unique_ptr<Pipeline>> pipes;
     Gpu(const Context::Options& o, std::string s) : ctx(o), spv(std::move(s)) {}
+    // Set-up cost: a pipeline the cache does not hold is compiled (10 ms and more on phones)
+    double pipeMs = 0;
+    std::string slow;
+    template <class... A> std::unique_ptr<Pipeline> make(const std::string& n, const A&... a) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto p = std::make_unique<Pipeline>(ctx, a...);
+        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        pipeMs += t;
+        if (t > 8) slow += " " + n;
+        return p;
+    }
+    void reportPipes() const { say("pipelines: %zu in %.0f ms, over 8 ms:%s\n", pipes.size(), pipeMs, slow.empty() ? " none" : slow.c_str()); }
     Pipeline& pipe(const std::string& n, uint32_t bindings, uint32_t pushBytes = sizeof(Push)) {
         auto& p = pipes[n];
-        if (!p) p = std::make_unique<Pipeline>(ctx, spv + "/" + n + ".spv", bindings, pushBytes, std::map<uint32_t, int32_t>{{0, 8}, {1, 8}});
+        if (!p) p = make(n,  spv + "/" + n + ".spv", bindings, pushBytes, std::map<uint32_t, int32_t>{{0, 8}, {1, 8}});
         return *p;
     }
     Pipeline& pipe(const std::string& n, const std::vector<Res>& r, uint32_t pushBytes) {  // images too
@@ -26,7 +39,7 @@ struct Gpu {
         if (!p) {
             std::vector<VkDescriptorType> t;
             for (auto& x : r) t.push_back(x.type());
-            p = std::make_unique<Pipeline>(ctx, spv + "/" + n + ".spv", (uint32_t)r.size(), pushBytes, std::map<uint32_t, int32_t>{{0, 8}, {1, 8}}, t);
+            p = make(n,  spv + "/" + n + ".spv", (uint32_t)r.size(), pushBytes, std::map<uint32_t, int32_t>{{0, 8}, {1, 8}}, t);
         }
         return *p;
     }
@@ -42,7 +55,7 @@ struct Gpu {
                 std::memcpy(&bits, &vals[k], 4);
                 sp[16 + k] = bits;
             }
-            p = std::make_unique<Pipeline>(ctx, spv + "/" + n + ".spv", (uint32_t)r.size(), pushBytes, sp, t);
+            p = make(n,  spv + "/" + n + ".spv", (uint32_t)r.size(), pushBytes, sp, t);
         }
         return *p;
     }
@@ -57,7 +70,7 @@ struct Gpu {
         return v;
     }
     std::unique_ptr<Image> img(int w, int h, VkFormat f, const char* n, int layers = 1) { return std::make_unique<Image>(ctx, (uint32_t)w, (uint32_t)h, f, n, (uint32_t)layers); }
-    std::unique_ptr<Buffer> buf(size_t floats, const char* n) { return std::make_unique<Buffer>(ctx, floats * 4, n); }
+    std::unique_ptr<Buffer> buf(size_t floats, const char* n, bool cpuReads = false) { return std::make_unique<Buffer>(ctx, floats * 4, n, cpuReads); }
 };
 
 }  // namespace mfsrv2

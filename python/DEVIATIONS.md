@@ -491,8 +491,131 @@ equal to v7 in every band. Not done: AOC (Adreno) for the new shaders, Test Lab,
   Leak test (`bleed.py`: saturated shapes on black / grey / white, still + moving, 1x + 2x): first form leaked up to +17 % colour 2-8 px outside moving shapes on black, so the rule may only take colour away (R - Y, B - Y never grow or change sign): neutral pixels
   now equal or cleaner than without it (worst +10 % of a small value, 2x moving black 4-8 px); thin coloured lines on white keep ~4-13 % more colour error (paler). Final truth 1x +0.21 dB, worst -0.32. Dropped: keeping colours that go on along a line (cancels 60-90 % of the fix).
 - **D119 (2026-12-22, speed: finest alignment step on the half-size image, default; `MFSRV2_ALIGN_HALF=0` = full size):** level-0 tiles are matched and refined on the level-1 image (8 x 8 px tiles, search radius 2), vectors doubled. fa_match8 / fa_ica8 / fa_residual8 / tr_search16 run one tile per group of 16 threads in one subgroup (subgroupAdd, no shared memory, no barriers; needs subgroup arithmetic and size >= 16, else the old shaders; `MFSRV2_NO_SMALL=1` = old). Same results as the 64-thread versions (fa_match8 0.00 dB on 12 truth scenes, tr_search16 114 dB image difference).
+- **D120 (2026-12-23, fixes D119's offset; `MFSRV2_LAST=0` = off, `MFSRV2_LAST_BLOCKS=1|2|4`):** the half-size ICA (3 steps) leans towards whole half-size pixels, so whole frames were off by up to 0.14 px as a function of shift mod 2. `fa_last` (16 threads, one subgroup; `fa_last_s` without) does one Gauss-Newton step per tile on the full-size image, gradients on the fly, step limited to 0.5 px, before the chain choice. Tile vector error against true motion, 12 frames of 192 px, mean of photo / photo2: day 0.095 -> 0.051 px (full size 0.052), dusk 0.101 -> 0.080 (0.074), night 0.123 -> 0.102 (0.084). Image: +0.07 dB at 1x (worst -0.11), +0.09 dB at 2x (worst -0.01) over 12 scenes; the zone plate keeps most of its loss (its matching goes wrong, not the last fraction). Mali-G615 gives the same errors as the Mac. This is the tile step: the merge solves motion again per 4 x 4 block (D57). Phone time and AOC open.
   Truth 1x with selector: mean -0.09 dB, worst -0.83 (repetitive). Real bursts 1x (grass 153213, car, 8 frames): checker worst 2 % .0162 -> .0162 and .0110 -> .0111, detail in textured blocks x1.0006 / x1.0001 (1 % quantiles 0.99-1.01), accepted frames 6.50 -> 6.45 / 6.08 -> 6.07. **2x on real bursts not checked yet.**
   Phone G615, car 8 frames, camera app running, back to back: ica 406 -> 47 ms, residual 291 -> 45-53, match fine 459 -> 45, align 2656 -> 1511-1544; tracker search only 395 -> 351-367. Whole run 14.8 -> 12.2-13.0 s. No AOC run for these shaders yet.
 - **D120 (2026-12-22, app library):** `app.cmake` + `src/main/cpp/app/mfsrv2_jni.cpp` build libmfsrv2.so from the same sources as the tool (`MFSRV2_LIBRARY`: errors throw instead of exit / abort, text goes to logcat tag RawLensMfsrv2, SPIR-V built in, frames from memory and mirrored to RGGB, result mirrored back). `sl_body` has more specialization constants than the NDK's glslc accepts: run `host/prebuild_app_shaders.sh` after changing it (the build stops on a stale copy).
+- **D121 (2026-12-23, noise fit):** the fitted read noise b is never below zero (`noise._fit_line`, `_fit_patch_level`, `cpu/noisefit.hpp`): the fit is then the line through the origin, as a < 0 already became a constant (D42). A two-tone chart gave b < 0; with a = 0 the gate / selector input log10 a was infinite and the whole image NaN: now log10 max(a, 1e-6) (`scene_gate`, `kernel_width`, `sg_v`, `sl_in`, `s2_in`). Fixture values: `fixtures/noise_d121.json`.
+- **D122 (2026-12-23, KernelNet on the GPU; `tools/pk_vk.hpp`, `shaders/nodes/gen_pk.py`, `dk_*.comp`, `fm_accum_net`, `fm_final_net`; weights `train/pkn_export.py`, switch `MFSRV2_KERNELNET=file`):** 24 channels, once per burst on the reference (half resolution, FP16 on Mali): M changes the merge kernels, U drives the sharpening. Lessons: (1) v3-v5 added the same RAW amount of brightness detail to R, G, B, which after white balance sharpens red about twice as much: now added in the neutral camera colour. (2) The sharpening must take its detail from the image BEFORE the texture step (D111) and be added after it, else it sharpens the grain put back on purpose (-3 dB). (3) Rc is capped at the 7 frames of the training. (4) At 1x sharpening loses truth in the full pipeline and on real bursts: 1x = kernels only, 2x = both. (5) Skipped when the noise fit shows no rise with brightness (fit failed: a scene without anything flat; the network then smeared fine text, -5 dB). (6) Real-burst score: four unseen frames instead of one; one may be blurrier than the burst.
+- **D123 (2026-12-23, patterns too fine for the half-size match; `MFSRV2_FOLD=0` = off, `_FOLD_LO/_HI/_LOOK/_FAR/_ODDS`; `align_vk.hpp` folds / refold):** per tile, gradient energy left on the half-size reference / full size. Below .1 - .25 the tile loses its vote on the camera motion (its weight came from the full-size image: confident and wrong). Below .4, and more than 0.3 px from the camera / local motion: that motion, corrected by 3 full-size steps (fa_last, <= 1 px), replaces the tile's vector where it fits the full-size image at least as well. Lapis +0.08 s for 8 frames (38 % of the tiles marked).
+- **D124 (2026-12-23, tracker D110 without false stripes; `tr_blur.glsl`, `tr_grey`, `tr_ref`, `track.hpp`):** the tracker averaged 2 x 2 px, thinned out, THEN blurred: stripes of 2 - 3 px became coarse false ones with another motion, and it replaced right vectors (photo with stripes: 0.7 % wrong tiles after the alignment, 11 % after the tracker; full-size alignment had the same fault). Now one Gaussian of the same width on the RAW pixels, then thinning. Same phone time.
+  Both together, seeds 41 + 43 + dusk + night + 2x, before -> after: photo with stripes +5.1 / +4.4 dB day, +3.9 dusk, +0.7 night, +2.5 at 2x; fine grid +3.4 / +3.8 day, +3.0 night; moving stripes +3.8 / +4.3 day, +6.2 dusk, +3.0 at 2x; zone plate +0.1 .. +0.8 dB (wrong tiles 69-76 -> 47-51 %, dusk 70 -> 57; full size now 35-40); photos -0.04 .. +1.5 dB; texture, text, motion within 0.15 dB. 33TJ: 8 % of the 64 px blocks merge > 1 frame more, 3 % fewer, no ghosts in the crops looked at. Python port open.
   Output modes: Auto = selector on (chooses per place, no per-image threshold), RGB = selector off, CFA RAW = clean candidate sampled at its Bayer site, 1x only, no selector / colour / texture steps. Not in the app path: D63 deshading and the Python highlight finish (finish.py).
 - **KernelNet v4 (2026-12-22, training; `train/pkn.py --v4`, work (local file)):** OI10k only (7321 images, 150 held out), noise added per burst from our own fits, 24 channels = 28,696 weights, sharpen-only polynomial, new losses: Bayer-pitch patterns in the error and places worse than the analytic merge. 1x then 2x, "both" variant, 20,000 steps each. Trained on the merge before the selector (D112) and D118: gates must be run through the full native pipeline before it can become default.
+
+## D125 KernelNet 1x on by default, kernels at most 1.25 x wider than the fixed rule
+
+The network may lengthen a kernel axis by at most 1.25 x (`kWide` in `pk_vk.hpp`, `MFSRV2_KERNELNET_WIDE`); narrowing keeps the trained limit of 2.5 x. Trained freely it bought
+noise reduction with fine detail on the noisiest burst.
+
+- Full GPU merge against the truth, 27 scenes (day, dusk, night): photos +0.19 dB, texture / text / flat +0.25, edge / star / motion / repetitive +0.36 on average. Worst: repetitive night -0.17,
+  motion day -0.04. Checker at most x1.04 (star day), fringe at most x1.05 (star day).
+- Real bursts, prediction of 4 unseen frames (Python merge), limit 1.25, relative to the fixed rule: 0543 error -2.4 %, real detail x0.949; 0039 -4.2 %, x0.991; road_rock_184641 -0.6 %, x0.999.
+- One frame alone on the same measure: 0543 error +30 %, detail x1.031; 0039 +14.6 %, x0.942; road_rock_184641 +161 %, x0.852. On 0543 the merge has much less error than one frame but NOT more fine detail.
+- An adaptive limit (1.1 in detail, 1.4 in flat) gave 0543 x0.966 / -2.0 % and 0039 x0.995 / -2.4 %: a little more detail for less gain, not taken.
+- Direction of the kernels against those of the noise-free scene (`python/bench/kernel_view.py --stats`): false direction in flat areas 0-0.3 % today, 0-1.1 % with the network; wrong direction on edges
+  0-0.6 % -> 0-1.9 %; missed edges fewer in most scenes (photo2 night 26.6 -> 22.1 %).
+- Lapis, 8 frames, 12.5 MP: network 0.37-0.43 s, whole merge the same within the spread of the runs; GPU memory +66 MiB.
+- 2x: not shipped, weights still training. Adreno not checked.
+
+## D126 (rejected, 2026-12-23) KernelNet for the kernel size only, direction from the fixed rule
+
+Idea: m = mean(log d1, log d2), m21 = 0, so the network cannot turn a kernel. It removes the wrong directions of D125 (0-1.9 % -> 0-0.6 % of edge pixels), but the full GPU merge loses: edge day -2.10 dB
+against the fixed rule (D125 +0.36), star day +0.50 (+1.32), repetitive +0.36 / -0.11 / -0.35 (+0.81 / +0.17 / -0.17); photos +0.21 (+0.19), texture / text / flat +0.29 (+0.25), real bursts equal.
+Error at the edges only the network finds, against the fixed rule: photo2 night -8.3 %, photo night -6.5 %, texture dusk -1.9 % (12-160 quads each: small samples). D125 stays.
+Mixed versions (network direction only where the rule is round) were tried in the Python merge on six scenes without edge day / star / repetitive: no clear gain.
+
+## D127 Colour stage chained on the GPU (`chroma_vk.hpp`, cd_*, dl_*)
+
+Low-pass (D81), wide pass and fine pass follow each other on the GPU with ring buffers of finished rows: one upload and one download per strip instead of three; every row is computed once per stage from
+finished rows, so there is no strip seam. Images are FP16 except the sums of squares. Same maths. Against the version before: Mac 82.6 dB at 1x (max 0.0023 of white) and at 2x (max 0.0051), lapis 87.3 dB (max 0.0025).
+Lapis, 8 frames, 12.5 MP, 1x, three runs each, alternating: colour stage 1.95 / 1.75 / 1.89 s -> 1.07 / 0.79 / 1.24 s, whole merge 13.7 / 8.6 / 9.2 -> 12.6 / 7.7 / 8.7 s (first run = shader compile). GPU peak 471 MiB, unchanged.
+malioc G615: no stack use. Adreno not checked.
+
+## D128 Camera motion from the whole picture, and tiles must beat noise (`cpu/global_motion.hpp`, `tools/align_vk.hpp`; native only, no Python port)
+
+Night burst 033221 (SNR about 1.4 per pixel, camera drift up to 17.6 px): 85-99 % of the tile vectors were more than 1 px wrong. They match noise, and the camera fit over them (D45) was pulled to zero by up to 7.8 px.
+A tile kept its own vector whenever it fitted slightly better, which noise always gives.
+
+1. RAW is summed over 4 .. 32 px; one affine motion is solved on all of it (every shift within 192 px, then robust Gauss-Newton). It replaces the tile fit only where its cost over the picture is lower.
+   The sums get a 1 2 1 blur, else half-pixel phases look better than whole-pixel ones (4 of 14 frames chose wrong without it). Only pictures of 768 px or more.
+2. A tile keeps its own vector only if it wins by more than 2 standard deviations of its summed noise (`MFSRV2_OWN`, `MFSRV2_OWN_GRAIN`; results flat from 2 to 8). Needs 1.
+
+Off: `MFSRV2_WHOLE=0`. Night crop, correlation with the plain average of the globally aligned frames (detail band): 0.79 -> 0.96 (true motion given: 0.97), detail kept 0.77 -> 0.92, grain x0.81 -> x0.75.
+Large synthetic scenes (896 px, 1x): day +0.00 (static and moving object), dark static +0.24, dark with moving object +0.11 (object itself -0.03), night +0.14, zone plate dusk +0.22 dB. The 192 px scenes of the truth set are below the size limit: unchanged.
+33TJ and dusk road: only the most changed places of the previews were looked at, no ghosts seen. 2x and Adreno not checked.
+
+## D129 Clean candidate: the floor needs a noise margin (`sl_low.glsl`, GPU; used by the 1x and 2x selectors)
+
+Purple shadows in both night_building bursts were made by the D112 selector. Its clean candidate was held at or above half the darkest same-colour RAW sample of the 3 x 3 window, and at or above zero.
+In deep shadow that sample is noise, so pixels were only ever lifted; red and blue have fewer samples in the window than green and rose more.
+Now the floor acts only 3 standard deviations of one sample below. Darkest 30 % of a roof crop, white-balanced RGB in RAW codes: mean of the frames 0.55 0.47 0.55, before 0.97 0.58 1.08, now 0.55 0.49 0.58.
+Truth, 896 px, 1x: promenade dark +0.05, wall dark moving +0.08, road night, promenade day and dusk 0.00, road day -0.01 dB. The camera's black level is right (within 0.05 code), so nothing was changed there.
+Not checked: 2x, dark dots beside glints (the reason for the floor) on real water, phone, Adreno.
+
+## D130 Stuck pixels repaired in the desktop loader (`python/native/defects.py`)
+
+The app repairs them in live bursts (its own code); the desktop runs did not, which left green dots. Found in the burst: same sensor position in 80 % of up to 8 frames, 6 standard deviations, nothing on the pixels next to it.
+Night bursts 3171 and 3026 (766 at the same place in both), foliage_hedge 10, water_rocks 5. `MFSRV2_NO_DEFECTS=1` = off.
+
+## D131 Night cleaner after the merge (`night_vk.hpp`, `nc_*.comp`, twin `mfsrv2/night.py`; OFF by default, MFSRv2 Lab "Night cleaner", `MFSRV2_NIGHT=1`)
+
+Owner: purple and green patches in dark places; brightness should look like film, no smearing, no lost colour. Off by default by the owner's order (2026-12-23).
+- In units of one merged pixel the noise of every detail size is the same in all dark scenes (4 truth scenes, 6 crops of a real night): nothing is estimated from the picture. Colour noise of
+  f x f means: .8, 1.3, 2.3, 3.0, 3.6, 3.6 / f^2 for f = 2 .. 64.
+- Broad colour on 64 .. 2 px grids: partners are chosen on a 3 x 3 blurred copy. Chosen by its own noise a green patch only met green patches and survived.
+- Grain, texture and the wobble of the mean change the brightness of the local colour (same hue), base = the clean pilot. First version added them equally to R, G, B under the merge's estimated
+  white balance: under street light dark grain came out green and bright grain purple (correlation of colour with grain .68, now .15).
+- Works on the merge before the colour stage; replaces the finished picture where brightness / noise < 12 .. 25, above it stays bit for bit.
+Real roof crop, colour patches by size (.5-1.5, 1.5-3, 3-6, 6-15, 15-40 px, RAW codes x 100): off 21.1 9.7 5.6 8.4 8.1, on 4.8 2.7 3.1 2.9 2.1.
+Truth, whole frame 1x: promenade dark +0.68, wall dark +0.51, road night -0.13, promenade day 0.00 dB. 2x: -0.09, -0.04, -0.28 dB. Fine brightness detail kept about .85 -> .75 in the darkest scenes.
+Strength `MFSRV2_NIGHT_COLOUR` (x known noise), `MFSRV2_NIGHT_GRAIN`. Off together with `MFSRV2_NO_CHROMA`.
+Left out: noise from quantiles of the picture, today's colour stage as input, a pass that puts colour back, colour from the pilot (green leak beside a bright edge).
+Open: phone time, Adreno.
+
+## D132 KernelNet at 2x: trained, tested, NOT shipped (2026-12-23)
+
+`both_2x.pt` (kernels + sharpening) beats the plain merge in training's own test (+1.06 dB), but not our full 2x pipeline. Truth scenes, dB against today:
+kernels only: promenade day -0.10, dusk +0.02, road day -0.10, night -0.12, wall day -0.09; moving object day: promenade -0.10, road -0.08.
+kernels + sharpening: -0.47, -1.11, -0.34, -0.02, -0.65; moving: -0.34, -0.37. Detail of .8-1.6 px goes from .87-1.01 of the truth to 1.04-1.18 by day and dusk: too much.
+Weaker sharpening on today's picture: best gain .01-.08 dB, and it loses at dusk at every strength. The likely reason is that it was trained on the bare merge, before the selector and texture steps.
+Scenes are made from our own 1x renders, so they hold little detail finer than that. 2x stays without a network; no `kernelnet2x.bin` in the app.
+
+## D133 Speed: strip merge overlaps CPU and GPU, cached read-back, smaller maps (2026-12-23)
+
+Same result: on the phone (G615, 16 frames of 12.5 MP, 1x) the first three steps give the byte-identical image; the FP16 maps change no value by 1/1023 (103-109 dB) and no truth score.
+- Two command sequences take turns (`strip_vk.hpp`): the CPU loads the next RAW and converts the finished band while the GPU works.
+- Buffers the CPU reads are CPU-cached (`Buffer(..., cpuReads)`; not coherent on Mali, so upload / download / Pixels sync their ranges). Without it the overlap lost time.
+- Block motion is a texture (`blkT`), not a buffer; the dense path keeps buffers (`*_buf.comp`). malioc: fm_fmed 11 -> 2 LS cycles; no gain measured.
+- Greys and edge sums (x 1024) are FP16 textures: edge pass .51 -> .30 s, grey .39 -> .24 s.
+Strip merge 6.3 -> 5.5 s in the cleanest pair; peak GPU memory 513 -> 522 MiB. The merge is bound by memory traffic, not by arithmetic: lighter shaders alone gave nothing, half-size maps did.
+Tried, no gain: work groups other than 8 x 8. Not done: FP16 motion vectors (would lose precision for large shifts). First-run shader compile about 5 s.
+App (same day): the merge ran at LOW GPU priority; with the viewfinder live that took 22.9 / 26.7 s against 18.8 s at the default, so `mfsrv2_jni.cpp` uses the default.
+
+## D134 Alignment overlaps the CPU; shaders compiled ahead (2026-12-23)
+
+Byte-identical motion and picture (G615, 16 frames of 12.5 MP).
+- `VkAligner::frameOverlap(data, raw, next)`: the next frame is copied and summed while the GPU matches this one; the camera-motion fit of a frame has the whole next GPU pass to finish (its pictures are kept in `movOld`, +33 MiB while aligning, below the merge's peak). Alignment 3.5-3.7 -> 2.5 s, whole merge 13.9 -> 13.0 s, viewfinder off.
+- The noise fit reads only the ICA vectors, so its aligner skips the camera motion (`icaOnly`).
+- `warm.hpp`: a made-up 4 x 1024 x 1024 burst that reaches every shader (98 of 98 at 1x). Merged once after an install (5.3 s cold), it leaves the first photo 0.05-0.2 s of set-up. CLI `--warm`; Merges log "pipelines: N in M ms".
+
+## D136 Alignment does less work, same result (2026-12-24)
+
+Byte-identical picture (checked against the same build with D137, full size).
+- Tile lists: `fa_last_l`, `fa_last_s_l`, `fa_residual_l`, `fa_residual8_l` visit only the tiles that need the step (`LIST` in `align.glsl`).
+- `fa_match16r1`: the coarse search with a radius of 1 as its own shader. Coarse search 387 -> 219 ms on G615 (16 frames of 12.5 MP).
+- The tracker's brightness images (D110) are made while each frame is on the GPU for the alignment (`VkAligner::also`, `TrackVk::grey`; `MFSRV2_TRACK_LATE=1` = the old way).
+- The noise fit's ICA runs as a batch (`VkAligner::icaBatch`).
+The single steps are shorter on the GPU; a gain for the whole merge is not proven yet (the runs on a busy phone spread by more than the difference).
+
+## D137 Clean mosaic: rows below the picture (2026-12-24)
+
+`cl_grad`, `cl_err` and `cl_sum` read rows below the last one, i.e. whatever the memory held. `lastRow()` clamps them. Changes a few pixels at the lower edge, <= 1.9/255.
+
+## D138 Edge check: a line that moved clear of itself (2026-12-24)
+
+The edge check (`fm_edge2h/v`) regresses the difference on the gradient. A thin strand that moved by more than its own width gives exactly zero there, so the frame passed and thinned the strand (hair against the sky had gaps).
+Now also the mean square difference beyond the noise, in units of the gradient; it cannot cancel. Summed 12 px each way along the line, only for a clear line above the noise, with the noise expected from the brightness around the pixel. The regression test itself runs where it ran before (tile span > 0.5 px).
+Without the sum along the line random dots of a night burst passed as lines (dark specks); a stricter 5 px window reopened the gaps.
+Fine hair contrast .903 -> .909, finest .779 -> .788. All 27 real bursts: largest tile change 2.1/255. Truth scenes 1x and 2x within .002 dB.
+Not changed: the full-size path (`fm_edgev`) and the Python reference, so the two differ from the default here.

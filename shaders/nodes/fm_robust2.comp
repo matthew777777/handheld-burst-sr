@@ -11,7 +11,7 @@ layout(binding = 1) uniform sampler2D sg1;
 layout(binding = 2) uniform sampler2D tab;                            // fm_table: noise std and expected difference of two means, linear
 layout(binding = 3) uniform sampler2D mun;                            // moving mean and std, linear, rows from ry / 2
 layout(binding = 4) uniform sampler2D sgn;
-layout(std430, binding = 5) readonly buffer D { vec4 flow[]; };       // blocks: x, y, span
+layout(binding = 5) uniform sampler2DArray blkT;                  // block motion (x, y, span, w), one layer per frame of the batch
 layout(binding = 6, rgba8) writeonly uniform image2D R;
 #include "spline.glsl"
 float one(ivec2 p, vec2 v, vec3 m, vec3 dt, vec3 st, vec4 s1, float s) {
@@ -32,9 +32,8 @@ void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy), nb = ivec2(pc.W, pc.H) >> 2;
     if (g.x >= pc.W / 2 || g.y >= pc.sh / 2) return;
     ivec2 p = g + ivec2(0, pc.sy / 2), t = min(p >> 1, nb - 1), a = clamp(t + 2 * (p & 1) - 1, ivec2(0), nb - 1), r = ivec2(p.x, p.y - pc.oy / 2);
-    int f0 = pc.frame * nb.x * nb.y;
-    vec3 own = flow[f0 + t.y * nb.x + t.x].xyz;
-    vec2 vy = flow[f0 + a.y * nb.x + t.x].xy, vx = flow[f0 + t.y * nb.x + a.x].xy;
+    vec3 own = texelFetch(blkT, ivec3(t, pc.frame), 0).xyz;
+    vec2 vy = texelFetch(blkT, ivec3(t.x, a.y, pc.frame), 0).xy, vx = texelFetch(blkT, ivec3(a.x, t.y, pc.frame), 0).xy;
     float s = own.z > M_TH ? S_MOVING : S_STATIC;
     vec3 m = dec(texelFetch(mu1, r, 0)).rgb, dt, st;
     for (int c = 0; c < 3; ++c) {

@@ -45,7 +45,7 @@ struct MotionTrack {
         for (int i = 0; i < kWin * kWin; ++i) { const float y = i / kWin - 7.5f, x = i % kWin - 7.5f;
             if (((i / kWin) & 1) || (i & 1)) { k[i] = 0; continue; }     // every second row and column: a quarter of the work, same result
             ks += k[i] = std::exp(-(y * y + x * x) / (2 * 4.5f * 4.5f)); }
-        const float blurred = 0.13f;                           // noise variance left by the sigma 0.8 blur; two frames, mean of four sites
+        const float blurred = 0.1179f;                         // noise variance left by the blur, x 4 (two frames below)
         std::vector<float> iv(G[0].size());                    // 1 / expected squared misfit: noise + what a whole-pixel vector misses (up to half a
         parallel(h, [&](int y) {                               // pixel per axis, variance 1 / 12, times the squared gradient), so a sharp still edge is settled
             for (int x = 0; x < w; ++x) {
@@ -184,18 +184,16 @@ private:
         for (int k = 0; k < T; ++k) th.emplace_back([&, k] { for (int i = k; i < n; i += T) f(i); });
         for (auto& t : th) t.join();
     }
-    std::vector<float> grey(const uint16_t* r, int W, float black, float white, float g) const {   // mean of each 2 x 2 site, sigma 0.8 blur
-        std::vector<float> q((size_t)h * w), t(q.size());
-        const float s = 0.25f / ((white - black) * g);
+    std::vector<float> grey(const uint16_t* r, int W, float black, float white, float g) const {   // D124: Gaussian on the RAW pixels (tr_blur.glsl)
+        static constexpr float k[6] = {0.22769839f, 0.15951692f, 0.07828893f, 0.02691788f, 0.00648378f, 0.00109411f};
+        const int H = 2 * h;
+        auto site = [](int i, int n) { return i < 0 ? i & 1 : i >= n ? n - 2 + (i & 1) : i; };
+        std::vector<float> q((size_t)h * w), t((size_t)H * w);
+        const float s = 1 / ((white - black) * g);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < w; ++x) { const uint16_t* p = r + (size_t)y * W; float o = 0; for (int i = 0; i < 6; ++i) o += k[i] * ((float)p[site(2 * x - i, W)] + p[site(2 * x + 1 + i, W)]); t[(size_t)y * w + x] = (o - black) * s; }
         for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) { const uint16_t* p = r + (size_t)2 * y * W + 2 * x; q[(size_t)y * w + x] = ((float)p[0] + p[1] + p[W] + p[W + 1] - 4 * black) * s; }
-        float k[4], z = 0;
-        for (int i = 0; i < 4; ++i) k[i] = std::exp(-i * i / (2 * 0.64f)), z += i ? 2 * k[i] : k[i];
-        for (float& i : k) i /= z;
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) { float o = k[0] * q[(size_t)y * w + x]; for (int i = 1; i < 4; ++i) o += k[i] * (q[(size_t)y * w + std::max(x - i, 0)] + q[(size_t)y * w + std::min(x + i, w - 1)]); t[(size_t)y * w + x] = o; }
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) { float o = k[0] * t[(size_t)y * w + x]; for (int i = 1; i < 4; ++i) o += k[i] * (t[(size_t)std::max(y - i, 0) * w + x] + t[(size_t)std::min(y + i, h - 1) * w + x]); q[(size_t)y * w + x] = o; }
+            for (int x = 0; x < w; ++x) { float o = 0; for (int i = 0; i < 6; ++i) o += k[i] * (t[(size_t)site(2 * y - i, H) * w + x] + t[(size_t)site(2 * y + 1 + i, H) * w + x]); q[(size_t)y * w + x] = o; }
         return q;
     }
 };

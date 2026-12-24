@@ -1,13 +1,13 @@
 #version 450
 // SPDX-License-Identifier: Apache-2.0
-// D66: box mean of radius pc.radius along pc.dir (0 = x, 1 = y) of two rgba32f images at once.
+// D66: box mean of radius pc.radius along pc.dir (0 = x, 1 = y) of two images at once.
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "cd.glsl"
 layout(binding = 0) uniform sampler2D in0;
 layout(binding = 1) uniform sampler2D in1;
-layout(binding = 2, rgba32f) writeonly uniform image2D out0;
-layout(binding = 3, rgba32f) writeonly uniform image2D out1;
+layout(binding = 2, rgba16f) writeonly uniform image2D out0;
+layout(binding = 3, rgba16f) writeonly uniform image2D out1;
 void main() {
     ivec2 t = ivec2(gl_GlobalInvocationID.xy);
     if (t.x >= pc.W || t.y >= pc.rows) return;

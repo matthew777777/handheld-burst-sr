@@ -27,7 +27,7 @@ def features(j0, a, b, n):
         kernel.CTX_BOX = box0
     lum = np.maximum(0.25 * (j0[0::2, 0::2] + j0[0::2, 1::2] + j0[1::2, 0::2] + j0[1::2, 1::2]), 1e-4)
     h, w = G.shape
-    f += [np.log10(lum), np.full((h, w), np.log10(a)), np.full((h, w), n / 16.0)]
+    f += [np.log10(lum), np.full((h, w), np.log10(max(a, 1e-6))), np.full((h, w), n / 16.0)]
     return np.stack(f).astype(np.float32)
 
 

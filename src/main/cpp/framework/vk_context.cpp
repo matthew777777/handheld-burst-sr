@@ -252,8 +252,11 @@ Context::~Context() {
 bool Context::hostVisible(uint32_t type) const {
     VkPhysicalDeviceMemoryProperties m;
     vkGetPhysicalDeviceMemoryProperties(phys_, &m);
-    const VkMemoryPropertyFlags f = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    return type < m.memoryTypeCount && (m.memoryTypes[type].propertyFlags & f) == f;
+    return type < m.memoryTypeCount && (m.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+}
+
+bool Context::hostCoherent(uint32_t type) const {
+    return type < memProps_.memoryTypeCount && (memProps_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 }
 
 void Context::probe() {

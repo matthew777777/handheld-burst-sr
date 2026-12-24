@@ -60,7 +60,7 @@ public:
         for (auto& t : A) t = g.img(QW, QR, f16, "sl amplitudes");
         for (auto& l : X) for (auto& t : l) t = g.img(QW, QR, f16, "sl layer");
         const size_t N = (size_t)R * W;
-        auto io = g.buf(N * 3 * S * S, "sl merged"), cb = g.buf(N * 3, "sl clean"), rw = g.buf(N / 2, "sl raw"), rc = g.buf(N, "sl Rc"), ev = g.buf(N / 2, "sl evidence"), o1 = two ? g.buf(N * 3, "sl merged at raw pitch") : nullptr, cl = two ? g.buf(N * 3, "sl clean limited rows") : nullptr;
+        auto io = g.buf(N * 3 * S * S, "sl merged", true), cb = g.buf(N * 3, "sl clean"), rw = g.buf(N / 2, "sl raw"), rc = g.buf(N, "sl Rc"), ev = g.buf(N / 2, "sl evidence"), o1 = two ? g.buf(N * 3, "sl merged at raw pitch") : nullptr, cl = two ? g.buf(N * 3, "sl clean limited rows") : nullptr;
         std::vector<uint16_t> keep((size_t)kHalo * W * 3 * S * S), next;           // rows above the strip as the merge left them
         for (int c0 = 0; c0 < H; c0 += kStrip) {
             const int c1 = std::min(c0 + kStrip, H), y0 = std::max(c0 - kHalo, 0), y1 = std::min(c1 + kHalo, H);

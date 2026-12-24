@@ -123,6 +123,8 @@ def _fit_line(xs, ys, ses, name):
         coef = cov @ A.T @ (Wv * ys[keep])
         if coef[0] < 0:
             coef = np.array([0.0, float(Wv @ ys[keep] / Wv.sum())])
+        elif coef[1] < 0:                          # D121: nor is it ever below zero in the dark: the line through the origin
+            coef = np.array([float((Wv * xs[keep]) @ ys[keep] / ((Wv * xs[keep]) @ xs[keep])), 0.0])
         return coef, cov
 
     keep = np.ones(xs.size, bool)
@@ -281,6 +283,8 @@ def _fit_patch_level(mu, tau, Q, M, S, a0, b0, iters=50, min_var=1e-12):
         coef = np.linalg.solve(A.T @ (A * Wv[:, None]), A.T @ (Wv * tau[sel] / M))
         if coef[0] < 0:
             coef = np.array([0.0, float(Wv @ tau[sel] / (M * Wv.sum()))])
+        elif coef[1] < 0:                                                   # D121, as in _fit_line
+            coef = np.array([float((Wv * mu[sel]) @ tau[sel] / (M * ((Wv * mu[sel]) @ mu[sel]))), 0.0])
         done = np.allclose(coef, (a, b), rtol=1e-6, atol=1e-15)
         a, b = float(coef[0]), float(coef[1])
         if done:

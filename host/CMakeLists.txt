@@ -31,6 +31,7 @@ target_compile_options(mfsrv2_nodes PRIVATE -Wall -Wextra -Wno-missing-field-ini
 # level is a per-shader A/B gate per plan section 9).
 find_program(GLSLANG glslangValidator REQUIRED)
 file(GLOB MFSRV2_SHADERS ${MFSRV2_ROOT}/shaders/nodes/*.comp)
+file(GLOB MFSRV2_INCLUDES CONFIGURE_DEPENDS ${MFSRV2_ROOT}/shaders/nodes/*.glsl)
 set(SPV_OUT ${CMAKE_BINARY_DIR}/spv)
 set(SPV_FILES)
 foreach(src ${MFSRV2_SHADERS})
@@ -43,11 +44,7 @@ foreach(src ${MFSRV2_SHADERS})
   add_custom_command(OUTPUT ${o}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_OUT}
     COMMAND ${GLSLANG} -V --target-env ${env} -o ${o} ${src}
-    DEPENDS ${src} ${MFSRV2_ROOT}/shaders/nodes/node.glsl ${MFSRV2_ROOT}/shaders/nodes/gather.glsl
-            ${MFSRV2_ROOT}/shaders/nodes/align.glsl ${MFSRV2_ROOT}/shaders/nodes/al_warp.glsl ${MFSRV2_ROOT}/shaders/nodes/fa_tex.glsl ${MFSRV2_ROOT}/shaders/nodes/strip.glsl
-            ${MFSRV2_ROOT}/shaders/nodes/spline.glsl ${MFSRV2_ROOT}/shaders/nodes/fm_gather.glsl ${MFSRV2_ROOT}/shaders/nodes/fm_window.glsl
-            ${MFSRV2_ROOT}/shaders/nodes/cd.glsl ${MFSRV2_ROOT}/shaders/nodes/ld.glsl ${MFSRV2_ROOT}/shaders/nodes/ld_block.glsl ${MFSRV2_ROOT}/shaders/nodes/fm_demosaic.glsl ${MFSRV2_ROOT}/shaders/nodes/omega.glsl ${MFSRV2_ROOT}/shaders/nodes/pk.glsl ${MFSRV2_ROOT}/shaders/nodes/dk.glsl ${MFSRV2_ROOT}/shaders/nodes/sg.glsl ${MFSRV2_ROOT}/shaders/nodes/fm_rfinal.glsl ${MFSRV2_ROOT}/shaders/nodes/fm_accum.glsl ${MFSRV2_ROOT}/shaders/nodes/cd_final.glsl ${MFSRV2_ROOT}/shaders/nodes/fa_match.glsl ${MFSRV2_ROOT}/shaders/nodes/fa_bmprobe.glsl
-            ${MFSRV2_ROOT}/shaders/nodes/cl.glsl ${MFSRV2_ROOT}/shaders/nodes/cl_blk.glsl ${MFSRV2_ROOT}/shaders/nodes/cl_vec.glsl ${MFSRV2_ROOT}/shaders/nodes/cl_up.glsl ${MFSRV2_ROOT}/shaders/nodes/gat.glsl ${MFSRV2_ROOT}/shaders/nodes/sl.glsl ${MFSRV2_ROOT}/shaders/nodes/sl_quad.glsl ${MFSRV2_ROOT}/shaders/nodes/s2_lp.glsl ${MFSRV2_ROOT}/shaders/nodes/sl_raw.glsl ${MFSRV2_ROOT}/shaders/nodes/sl_low.glsl
+    DEPENDS ${src} ${MFSRV2_INCLUDES}
     COMMENT "SPIR-V ${n}" VERBATIM)
   list(APPEND SPV_FILES ${o})
 endforeach()

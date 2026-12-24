@@ -66,7 +66,7 @@ def features(J, o, F, C, r, a, b, extra=None):
     sd = np.sqrt(np.maximum(a * np.clip(uniform_filter(g0, 4), 0, None) + b, 1e-12))
     con = np.sqrt(np.maximum(uniform_filter(g0 ** 2, 4) - uniform_filter(g0, 4) ** 2, 0)) / sd
     det = extra if extra is not None else np.zeros((7, H, W))
-    base = np.concatenate([det, np.stack([Rc, np.log1p(con), np.full((H, W), np.log10(a)), np.full((H, W), n / 16.0)])])
+    base = np.concatenate([det, np.stack([Rc, np.log1p(con), np.full((H, W), np.log10(max(a, 1e-6))), np.full((H, W), n / 16.0)])])
     sdo = np.sqrt(np.maximum(a * np.clip(F.mean(-1), 0, None) + b, 1e-12))
     camp = np.log1p(np.abs(C).transpose(0, 3, 1, 2).reshape(9, H, W) / sdo[None])
     lum = lambda x: 0.25 * x[..., 0] + 0.5 * x[..., 1] + 0.25 * x[..., 2]
@@ -161,7 +161,7 @@ def inputs_b(J, o, F, r, a, b, pool=1):
     dfe = np.log1p(uniform_filter(dY * dY, 7) / var1)[e]
     sdo = np.sqrt(np.maximum(a * np.clip(F.mean(-1), 0, None) + b, 1e-12))[e]
     h, w = Rc.shape
-    f = np.concatenate([np.stack([Rc, np.log1p(con), np.full((h, w), np.log10(a)), np.full((h, w), n / 16.0)]),
+    f = np.concatenate([np.stack([Rc, np.log1p(con), np.full((h, w), np.log10(max(a, 1e-6))), np.full((h, w), n / 16.0)]),
                         np.log1p(np.abs(cq).reshape(9, h, w) / sdo[None]), dfe[None]]).astype(np.float32)
     if pool > 1:                                                           # edge repeated to whole blocks (GPU: grid rounded up)
         f = np.pad(f, ((0, 0), (0, (-h) % pool), (0, (-w) % pool)), mode="edge")

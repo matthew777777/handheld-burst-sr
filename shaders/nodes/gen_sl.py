@@ -45,7 +45,7 @@ def inp(IN=IN):                                             # 24 inputs at 2x: +
     vec4 f[6];
     f[0] = log(1.0 + vec4(abs(a.xyz), abs(b.x)) * is), f[1] = log(1.0 + vec4(abs(b.yz), abs(c.xy)) * is);
     f[2] = vec4(log(1.0 + vec3(abs(c.z) * is, a.w, texelFetch(Q1, q, 0).w * is)), Rc[2 * q.y * pc.W + 2 * q.x] / float(max(pc.frames - 1, 1)));
-    f[3] = vec4(log(1.0 + con), log(pc.a) / log(10.0), float(pc.frames) / 16.0, E.x), f[4] = vec4(E.yzw, log(1.0 + z.x)), f[5] = vec4(log(1.0 + vec3(z.yz, 4.0 * z.w * z.w)), @X);
+    f[3] = vec4(log(1.0 + con), log(max(pc.a, 1e-6)) / log(10.0), float(pc.frames) / 16.0, E.x), f[4] = vec4(E.yzw, log(1.0 + z.x)), f[5] = vec4(log(1.0 + vec3(z.yz, 4.0 * z.w * z.w)), @X);
 """.replace('@X', 'log(1.0 + sqrt(max(m.z, 0.0)))' if IN == 24 else '0.0')
     for k in range(6):
         s += '    vec4 x%d = clamp((f[%d] - %s) * %s, vec4(-6), vec4(6));\n' % (k, k, vec4(lambda r: mu(4 * k + r)), vec4(lambda r: isd(4 * k + r)))

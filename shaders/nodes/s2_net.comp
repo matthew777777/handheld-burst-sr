@@ -118,7 +118,7 @@ void main() {
     if (q.x >= QW() || q.y >= QR()) return;
     vec4 a = texelFetch(I0, q, 0), b = texelFetch(I1, q, 0), c = texelFetch(I2, q, 0), e = texelFetch(I3, q, 0);
     vec4 z0 = vec4(w96, w97, w98, 0.0) + vec4(w0, w16, w32, 0.0) * a.x + vec4(w1, w17, w33, 0.0) * a.y + vec4(w2, w18, w34, 0.0) * a.z + vec4(w3, w19, w35, 0.0) * a.w + vec4(w4, w20, w36, 0.0) * b.x + vec4(w5, w21, w37, 0.0) * b.y + vec4(w6, w22, w38, 0.0) * b.z + vec4(w7, w23, w39, 0.0) * b.w + vec4(w8, w24, w40, 0.0) * c.x + vec4(w9, w25, w41, 0.0) * c.y + vec4(w10, w26, w42, 0.0) * c.z + vec4(w11, w27, w43, 0.0) * c.w + vec4(w12, w28, w44, 0.0) * e.x + vec4(w13, w29, w45, 0.0) * e.y + vec4(w14, w30, w46, 0.0) * e.z + vec4(w15, w31, w47, 0.0) * e.w;
-    imageStore(G, q, 0.01 * float(pc.guard) / (1.0 + exp(-z0)));
+    imageStore(G, q, 1.0 / (1.0 + exp(-z0)));
     vec4 z1 = vec4(w99, w100, w101, 0.0) + vec4(w48, w64, w80, 0.0) * a.x + vec4(w49, w65, w81, 0.0) * a.y + vec4(w50, w66, w82, 0.0) * a.z + vec4(w51, w67, w83, 0.0) * a.w + vec4(w52, w68, w84, 0.0) * b.x + vec4(w53, w69, w85, 0.0) * b.y + vec4(w54, w70, w86, 0.0) * b.z + vec4(w55, w71, w87, 0.0) * b.w + vec4(w56, w72, w88, 0.0) * c.x + vec4(w57, w73, w89, 0.0) * c.y + vec4(w58, w74, w90, 0.0) * c.z + vec4(w59, w75, w91, 0.0) * c.w + vec4(w60, w76, w92, 0.0) * e.x + vec4(w61, w77, w93, 0.0) * e.y + vec4(w62, w78, w94, 0.0) * e.z + vec4(w63, w79, w95, 0.0) * e.w;
-    imageStore(B, q, 0.01 * float(pc.guard) / (1.0 + exp(-z1)));
+    imageStore(B, q, 1.0 / (1.0 + exp(-z1)));
 }

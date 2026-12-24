@@ -10,7 +10,7 @@ layout(binding = 0) uniform sampler2D movQ;                       // linear
 layout(binding = 1) uniform sampler2D cq;
 layout(binding = 2) uniform sampler2D ten;
 layout(binding = 3) uniform sampler2D v;
-layout(std430, binding = 4) readonly buffer B_ { vec4 blk[]; };
+layout(binding = 4) uniform sampler2DArray blkT;                  // block motion (x, y, span, w), one layer per frame of the batch
 layout(binding = 5, rg16f) writeonly uniform image2D err;
 #include "cl_vec.glsl"
 #include "cl_up.glsl"

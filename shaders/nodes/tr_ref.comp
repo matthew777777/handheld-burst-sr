@@ -12,5 +12,5 @@ void main() {
     if (p.x >= pc.w || p.y >= pc.h) return;
     float c = blurY(p.x, p.y);
     vec2 g = 0.5 * vec2(blurY(min(p.x + 1, pc.w - 1), p.y) - blurY(max(p.x - 1, 0), p.y), blurY(p.x, min(p.y + 1, pc.h - 1)) - blurY(p.x, max(p.y - 1, 0)));
-    imageStore(dst, p >> 1, vec4(c, 1.0 / ((pc.a * max(c, 0.0) + pc.b) * 0.065 + pc.kGrad * dot(g, g) + 1e-12), 0, 0));
+    imageStore(dst, p >> 1, vec4(c, 1.0 / ((pc.a * max(c, 0.0) + pc.b) * 0.0590 + pc.kGrad * dot(g, g) + 1e-12), 0, 0));
 }

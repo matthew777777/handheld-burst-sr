@@ -8,6 +8,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
+import defects  # noqa: E402
 from mfsrv2 import align, grey, merge, noise, rawio  # noqa: E402
 
 
@@ -28,6 +29,10 @@ def prepare(paths, out, s=1, deshade=False, crop=""):
         black, white = float(np.mean(fr.black)), float(fr.white)
         site = [float(np.asarray(fr.black)[2 * ((y + oy) & 1) + ((x + ox) & 1)]) for y in (0, 1) for x in (0, 1)]    # R, G, G, B (D100)
     raw = np.stack(raws)
+    if not os.environ.get("MFSRV2_NO_DEFECTS"):    # D130
+        bad = defects.find(raw)
+        defects.repair(raw, bad)
+        print(f"stuck pixels repaired: {len(bad)}")
     from mfsrv2 import opcodes
     gm = opcodes.bayer_gains(paths[0], raw.shape[1], raw.shape[2])
     if deshade and gm is not None and gm.max() > 1.2:

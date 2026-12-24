@@ -83,5 +83,5 @@ void main() {
     if (q.x >= QW() || q.y >= QR()) return;
     vec4 a = texelFetch(I0, q, 0), b = texelFetch(I1, q, 0), c = texelFetch(I2, q, 0), e = texelFetch(I3, q, 0);
     vec4 z0 = vec4(w64, w65, w66, w67) + vec4(w0, w16, w32, w48) * a.x + vec4(w1, w17, w33, w49) * a.y + vec4(w2, w18, w34, w50) * a.z + vec4(w3, w19, w35, w51) * a.w + vec4(w4, w20, w36, w52) * b.x + vec4(w5, w21, w37, w53) * b.y + vec4(w6, w22, w38, w54) * b.z + vec4(w7, w23, w39, w55) * b.w + vec4(w8, w24, w40, w56) * c.x + vec4(w9, w25, w41, w57) * c.y + vec4(w10, w26, w42, w58) * c.z + vec4(w11, w27, w43, w59) * c.w + vec4(w12, w28, w44, w60) * e.x + vec4(w13, w29, w45, w61) * e.y + vec4(w14, w30, w46, w62) * e.z + vec4(w15, w31, w47, w63) * e.w;
-    imageStore(G, q, 0.01 * float(pc.guard) / (1.0 + exp(-z0)));
+    imageStore(G, q, 1.0 / (1.0 + exp(-z0)));
 }

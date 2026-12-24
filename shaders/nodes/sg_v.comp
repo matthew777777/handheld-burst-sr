@@ -44,7 +44,7 @@ void main() {
     imageStore(C0, q, vec4(cc, 0.0));
     imageStore(C1, q, vec4(cx, 0.0));
     imageStore(C2, q, vec4(cy, 0.0));
-    imageStore(Q0, q, vec4(rc, log(1.0 + sqrt(max(q4 - s4 * s4, 0.0)) / sd), log(pc.a) / log(10.0), float(pc.frames) / 16.0));
+    imageStore(Q0, q, vec4(rc, log(1.0 + sqrt(max(q4 - s4 * s4, 0.0)) / sd), log(max(pc.a, 1e-6)) / log(10.0), float(pc.frames) / 16.0));
     imageStore(Q1, q, vec4(lc, lx.x));
     imageStore(Q2, q, vec4(lx.yz, ly.xy));
     imageStore(Q3, q, vec4(ly.z, log(1.0 + e7 / var1), 0.0, 0.0));

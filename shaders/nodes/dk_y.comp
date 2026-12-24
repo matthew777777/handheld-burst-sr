@@ -1,27 +1,14 @@
 #version 450
 // SPDX-License-Identifier: Apache-2.0
-// D82: per output pixel of the strip: Y = (R + 2 G + B) / 4, the burst share (single.py burst_share: Rc Gaussian 1.5, radius 6, reflect;
-// 1.5 -> 3 frames, smoothstep) and frames merged 1 + Rc.
+// D122: brightness Y = (R + 2 G + B) / 4 of the strip.
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "dk.glsl"
 layout(std430, binding = 0) readonly buffer I { float rgb[]; };
-layout(std430, binding = 1) readonly buffer R { float Rc[]; };
-layout(binding = 2, r32f) writeonly uniform image2D Y;
-layout(binding = 3, rg32f) writeonly uniform image2D T;
-int refl(int i, int n) { return i < 0 ? -i - 1 : (i >= n ? 2 * n - i - 1 : i); }
+layout(binding = 1, r32f) writeonly uniform image2D Y;
 void main() {
     ivec2 t = ivec2(gl_GlobalInvocationID.xy);
     if (t.x >= pc.W || t.y >= pc.rows) return;
-    int i = 3 * (t.y * pc.W + t.x), RH = pc.H / pc.s;
-    ivec2 p = ivec2(t.x, t.y + pc.y0) / pc.s;
-    float s = 0.0, ws = 0.0;
-    for (int dy = -6; dy <= 6; ++dy)
-        for (int dx = -6; dx <= 6; ++dx) {
-            float w = exp(-float(dx * dx + dy * dy) / 4.5);
-            s += w * Rc[refl(p.y + dy, RH) * pc.RW + refl(p.x + dx, pc.RW)], ws += w;
-        }
-    float u = clamp((s / ws - 1.5) / 1.5, 0.0, 1.0);
+    int i = 3 * (t.y * pc.W + t.x);
     imageStore(Y, t, vec4(0.25 * (rgb[i] + 2.0 * rgb[i + 1] + rgb[i + 2])));
-    imageStore(T, t, vec4(u * u * (3.0 - 2.0 * u), 1.0 + Rc[p.y * pc.RW + p.x], 0.0, 0.0));
 }

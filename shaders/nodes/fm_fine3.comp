@@ -11,7 +11,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(binding = 0) uniform sampler2D refG;                       // reference grey (fm_greyy), rows from oy
 layout(binding = 1) uniform sampler2D movG;                       // moving grey (divided by gain), rows from ry, linear
 layout(std430, binding = 2) readonly buffer D { vec4 flow[]; };   // tiles: x, y, span, 0 (raw px), all moving frames
-layout(std430, binding = 3) writeonly buffer O { vec4 blk[]; };   // blocks of every batch layer
+layout(binding = 3, rgba32f) writeonly uniform image2D blk;       // blocks of this batch layer
 #include "fm_grey.glsl"
 const float CHANGE_SIGMA = 3.0, SWITCH_SPAN = 0.25, PRIOR = 0.25, STEP = 1.0, WIN = 12.0;
 const int G = 10;
@@ -109,5 +109,5 @@ void main() {
     }
     if (!live) return;
     if ((pc.opening & 4096) != 0) f = own.xy;                          // tests: tile vectors only
-    blk[pc.oh * nxb() * nyb() + b.y * nxb() + b.x] = vec4(f, own.z, 0.0);
+    imageStore(blk, b, vec4(f, own.z, 0.0));
 }

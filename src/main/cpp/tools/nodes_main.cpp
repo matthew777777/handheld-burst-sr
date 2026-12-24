@@ -10,11 +10,14 @@
 #include "../cpu/noisefit.hpp"
 #include "../cpu/nodes.hpp"
 #include "align_vk.hpp"
+#include "warm.hpp"
 #include "strip_vk.hpp"
 #include "scene_gate_vk.hpp"
 #include "select_vk.hpp"
+#include "pk_vk.hpp"
 #include "pixels.hpp"
 #include "chroma_vk.hpp"
+#include "night_vk.hpp"
 #include "luma_dct_vk.hpp"
 #include "track_vk.hpp"
 #include "texture_vk.hpp"
@@ -56,6 +59,7 @@ struct Fixture {
     bool perChannel = true;
     int mcL = 500, mcTrials = 4000;
     double floor = 0;
+    std::shared_ptr<TrackVk> track;                     // D110: brightness images made while the frames are on the GPU for the alignment
 };
 
 Fixture loadFixture(const std::string& dir) {
@@ -189,6 +193,12 @@ void runAlign(Fixture& f, const std::string& dir, const std::string& out, Gpu* g
         if (gpu) {
             vk = std::make_unique<VkAligner>(*gpu, f.align, f.H, f.W, fast);
             vk->deferConsensus = direct;
+            if (direct && f.perChannel && f.F > 2 && !std::getenv("MFSRV2_NO_TRACK") && !std::getenv("MFSRV2_TRACK_CPU") && !std::getenv("MFSRV2_TRACK_LATE")) {
+                f.track = std::make_shared<TrackVk>();
+                vk->also = [&f, gpu, t = f.track.get()](Sequence& q, Buffer& raw, int n, float gain) {
+                    t->grey(*gpu, q, raw, n, f.H, f.W, gain, (float)f.black[0], (float)f.white, (f.a[0] + 2 * f.a[1] + f.a[2]) / 4, (f.b[0] + 2 * f.b[1] + f.b[2]) / 4);
+                };
+            }
             std::vector<std::future<void>> smooth;      // D43 of frame n on the CPU while the GPU aligns n + 1
             flows.reserve((size_t)f.F);
             auto b = gpu->buf(direct ? 1 : N, "grey in");
@@ -196,7 +206,7 @@ void runAlign(Fixture& f, const std::string& dir, const std::string& out, Gpu* g
                 if (direct) {
                     const uint16_t* r = f.raw.data() + (size_t)n * N;
                     if (n) {                       // overlap: frame n returns n - 1 (its camera-motion fit ran beside n's start)
-                        auto done = vk->frameOverlap(r, rawOf(f));
+                        auto done = vk->frameOverlap(r, rawOf(f), n + 1 < f.F ? r + N : nullptr);
                         if (done) flows.push_back(std::move(*done)), smooth.push_back(std::async(std::launch::async, [&, i = flows.size() - 1] { vk->finish(flows[i]); }));
                     } else vk->reference(r, rawOf(f));
                     if (n == f.F - 1)
@@ -266,11 +276,13 @@ void runNoiseFit(Fixture& f, const std::string& dir, const std::string& out, boo
     if (gpu && fast)
         flowFn = [&](const std::vector<cpu::nf::Frame>& F, const cpu::AlignOptions& o) {
             VkAligner vk(*gpu, o, h, w, true);
+            vk.icaOnly = true;
             std::vector<cpu::Grid<cpu::V2>> flow;
             const size_t N = (size_t)h * w, per = F.size() / areas;
-            for (size_t k = 0; k < F.size(); ++k)
-                if (k % per) flow.push_back(vk.frame(src + k * N, rawOf(f)).ica);
-                else vk.reference(src + k * N, rawOf(f));
+            for (size_t k = 0; k < F.size(); k += per) {
+                vk.reference(src + k * N, rawOf(f));
+                for (auto& q : vk.icaBatch(src + (k + 1) * N, N, (int)per - 1, rawOf(f))) flow.push_back(std::move(q.ica));
+            }
             return flow;
         };
     else if (gpu)  // the GPU aligner (FP32); the flow decides which frame pairs count as whole-pixel shifts
@@ -494,7 +506,8 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
             go([&](auto&&... x) { tr.run(x...); });
             say("motion track CPU %.1f ms, %.1f %% of the vectors changed\n", tr.ms, 100 * tr.share);
         } else {
-            TrackVk tr;
+            TrackVk own;
+            TrackVk& tr = f.track ? *f.track : own;
             go([&](auto&&... x) { tr.run(g, x...); });
             say("motion track GPU %.1f ms (wall %.1f), %.1f %% of the vectors changed:", tr.ms, tr.wallMs, 100 * tr.share);
             for (auto& [k, t] : tr.passMs) say(" %s %.1f", k.c_str(), t);
@@ -521,6 +534,21 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
     m.exposureWeight = f.perChannel && !std::getenv("MFSRV2_NO_EXPOSURE_WEIGHT");   // D72, off in paper mode
     if (const char* e = std::getenv("MFSRV2_ROB_OPEN")) m.opening = std::atoi(e);
     const bool keep = !noDump || rgbOnly;
+    KernelNet net;                                                                  // D122: MFSRV2_KERNELNET = weights (train/pkn_export.py)
+    const char* netW = std::getenv("MFSRV2_KERNELNET");
+    const bool learnt = netW && *netW && !std::getenv("MFSRV2_NO_KERNELNET") && keep && f.perChannel && f.F > 2 && m.demosaic && !wantClean &&
+                        f.a[0] + f.a[1] + f.a[2] > 0;                               // no rise of noise with brightness = the noise fit failed (nothing flat in the scene)
+    if (learnt) {
+        if (!net.load(netW, f.S)) throw std::runtime_error(std::string("KernelNet: cannot read weights ") + netW);
+        StripPush q = m.push();
+        net.run(g, q, f.raw.data());
+        if (std::getenv("MFSRV2_KERNELNET_DUMP"))                                    // checks: the network's two maps
+            saveNpy(out + "/kn_m.npy", {net.M->height(), net.M->width(), 4}, g.read(*net.M)), saveNpy(out + "/kn_u.npy", {net.U->height(), net.U->width(), 4}, g.read(*net.U));
+        if (!std::getenv("MFSRV2_KERNELNET_NO_KERNEL")) m.netM = net.M.get();
+        say("KernelNet %.1f ms:", net.ms);
+        for (auto& [k, t] : net.passMs) say(" %s %.1f", k.c_str(), t);
+        say("\n");
+    }
     Pixels rgb;
     if (keep) rgb.v.resize((size_t)OH * OW * 3);
     cpu::Img<float> rc(f.H, f.W);
@@ -544,7 +572,7 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
         auto t = std::chrono::steady_clock::now();
         const size_t c = (size_t)rows * OW * 3;
         if (keep) rgb.set((size_t)y * OW * 3, p, c);
-        for (size_t i = 0; i < c; ++i) std::isfinite(p[i]) ? (void)(mean[i % 3] += p[i]) : (void)++bad;
+        for (size_t i = 0; i < c && !resultSink; ++i) std::isfinite(p[i]) ? (void)(mean[i % 3] += p[i]) : (void)++bad;
         sinkMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     });
     lap("strips");
@@ -591,11 +619,24 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
         clean = Pixels(), std::vector<uint32_t>().swap(evidence);
     }
     lap("selector");
+    Pixels smooth;                                                                 // the image before the texture step
+    auto sharpen = [&] {
+        if (!learnt || !net.sharpens() || std::getenv("MFSRV2_KERNELNET_NO_SHARPEN")) return;
+        net.ms = 0, net.passMs.clear();
+        net.sharpen(g, rgb, smooth.v.empty() ? rgb : smooth, rc.v, f.W, f.H, wbR, wbB);
+        say("KernelNet sharpening %.1f ms:", net.ms);
+        for (auto& [k, t] : net.passMs) say(" %s %.1f", k.c_str(), t);
+        say("\n");
+        lap("sharpen");
+    };
+    const bool early = std::getenv("MFSRV2_KERNELNET_EARLY");                      // test: before the colour and texture steps, which then change their answer
+    if (early) sharpen();
     if (keep && f.perChannel && f.F > 1 && !std::getenv("MFSRV2_NO_CHROMA")) {   // D66 / D66b on the GPU
         float a[3], b[3];
         for (int c = 0; c < 3; ++c) a[c] = (float)f.a[c], b[c] = (float)f.b[c];
         const bool texture = !std::getenv("MFSRV2_NO_TEXTURE");              // D111
-        const Pixels before = texture ? rgb : Pixels();
+        const bool night = std::getenv("MFSRV2_NIGHT");                      // D131: opt-in until the real bursts are approved
+        const Pixels before = texture || night ? rgb : Pixels();
         lap("copy");
         ChromaDenoiser cd;
         cd.run(g, rgb, rc.v, OW, OH, f.S, a, b, wbR, wbB);
@@ -604,6 +645,7 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
         for (auto& t : cd.passMs) say(" %s %.1f", t.first.c_str(), t.second);
         say("\n");
         if (texture) {
+            if (learnt && net.sharpens() && !std::getenv("MFSRV2_KERNELNET_LATE")) smooth = rgb;
             if (std::getenv("MFSRV2_TEXTURE_CPU")) {                         // the C++ twin
                 TextureKeep tk;
                 std::vector<float> t = rgb.floats();
@@ -619,6 +661,14 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
                 say("\n");
             }
         }
+        if (night) {
+            NightCleaner nc;
+            nc.run(g, rgb, before, rc.v, f.W, f.H, f.S, a, b, wbR, wbB);
+            lap("night");
+            say("night cleaner %.1f ms (cpu %.1f, %d of %d strips):", nc.ms, nc.cpuMs, nc.strips, nc.all);
+            for (auto& t : nc.passMs) say(" %s %.1f", t.first.c_str(), t.second);
+            say("\n");
+        }
         if (std::getenv("MFSRV2_LUMA")) {                                     // D108: brightness noise, judged on the merged image
             LumaDct lw;
             float om[3];
@@ -633,6 +683,7 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
             say("\n");
         }
     }
+    if (!early) sharpen();
     if (gate) {                                                                  // D92 after the colour steps: the single-frame image gets the
         if (!std::getenv("MFSRV2_NO_DIFFLP") && !std::getenv("MFSRV2_NO_CHROMA")) {   // colour-difference low-pass only (pipeline scene_gate_post,
             ChromaDenoiser dl;                                                   // scene_gate_single_tail "difflp")
@@ -679,7 +730,8 @@ void runStrips(const Fixture& f, const std::string& out, Gpu& g) {
 #ifndef MFSRV2_LIBRARY
 int main(int argc, char** argv) {
     std::string fix, out, backend = "cpu64", spv;
-    bool own = false, native = false;
+    bool own = false, native = false, warm = false;
+    std::vector<uint16_t> warmRaw;
     uint64_t maxMb = 0;
     int vfPriority = 2, nice = 100;  // 2 = no viewfinder stand-in; 100 = not given
     bool givenPriority = false;
@@ -695,6 +747,7 @@ int main(int argc, char** argv) {
         else if (a == "--own-flow") own = true;
         else if (a == "--native") own = native = true;
         else if (a == "--no-dump") noDump = true;
+        else if (a == "--warm") warm = true;                       // the made-up burst of warm.hpp instead of the fixture's frames
         else if (a == "--fast") fast = true;
         else if (a == "--slice") opt.sliceMs = std::atof(next().c_str());
         else if (a == "--priority") opt.priority = std::atoi(next().c_str()), givenPriority = true;
@@ -717,6 +770,8 @@ int main(int argc, char** argv) {
     memguard::start(maxMb);  // Android / Linux: never push the device into low memory (memguard.hpp)
     auto t0 = std::chrono::steady_clock::now();
     Fixture f = loadFixture(fix);
+    const float wb[4] = {(float)f.black[0], (float)f.black[1], (float)f.black[2], (float)f.black[3]};
+    if (warm) f.F = kWarmFrames, f.H = f.W = kWarmSize, f.raw.shape = {(size_t)f.F, (size_t)f.H, (size_t)f.W}, warmRaw = warmBurst(wb, (float)f.white), f.raw.p = warmRaw.data(), f.push.W = f.W, f.push.H = f.H, f.push.rMax = 8.0f * (f.F - 1) / 19;
     say("load ms: %.1f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (backend == "noise") return runNoise(f, out, false), 0;
     if (backend == "noisefit") return runNoiseFit(f, fix, out, false), 0;
@@ -762,6 +817,7 @@ int main(int argc, char** argv) {
         for (std::string l; std::getline(st, l);)
             if (l.rfind("VmHWM", 0) == 0) say("peak memory (VmHWM): %s\n", l.substr(6).c_str());
     if (gpu) say("peak gpu memory: %llu MiB\n", (unsigned long long)(memguard::state().peak >> 20));
+    if (gpu) gpu->reportPipes();
     if (gpu && !opt.pipelineCachePath.empty()) gpu->ctx.savePipelineCache();
     say("total ms: %.1f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return 0;

@@ -10,7 +10,7 @@ layout(binding = 1) uniform sampler2D cq;
 layout(binding = 2) uniform sampler2D gx;
 layout(binding = 3) uniform sampler2D gy;
 layout(binding = 4) uniform sampler2D v;
-layout(std430, binding = 5) readonly buffer B_ { vec4 blk[]; };
+layout(binding = 5) uniform sampler2DArray blkT;                  // block motion (x, y, span, w), one layer per frame of the batch
 layout(binding = 6, rg32f) writeonly uniform image2D pq;
 #include "cl_vec.glsl"
 void main() {
@@ -22,7 +22,7 @@ void main() {
     for (int i = 0; i < 4; ++i) {
         ivec2 o = ivec2(i & 1, i >> 1), d = 2 * o - 1;
         vec2 u = mix(mix(V[4], V[4 + d.x], 0.25), mix(V[4 + 3 * d.y], V[4 + 3 * d.y + d.x], 0.25), 0.25), x = vec2(2 * h + o) + u + vec2(0, (pc.sy - pc.ry) >> 1);
-        e[i] = greyOf(textureLod(movQ, (x + 0.5) / sz, 0.0)) / pc.gain - greyOf(texelFetch(cq, 2 * h + o, 0));
+        e[i] = greyOf(textureLod(movQ, vec2(x.x + 0.5, min(x.y + 0.5, lastRow())) / sz, 0.0)) / pc.gain - greyOf(texelFetch(cq, 2 * h + o, 0));
     }
     imageStore(pq, h, vec4(dot(e, texelFetch(gx, h, 0)), dot(e, texelFetch(gy, h, 0)), 0, 0) * (0.25 / GS));
 }

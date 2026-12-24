@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// D82 KernelNet trunk (train/pkn.py Net, v3; train/pkn_export.py): activations are float planes [channel][row][col] of a strip region.
+// D122 KernelNet passes (gen_pk.py, src/main/cpp/tools/pk_vk.hpp). in / out: the level read and the level written; Y0 = first global row of a strip.
 layout(push_constant) uniform P {
-    int inW, inH, outW, outH;     // region sizes (input / output level)
-    int inY0, outY0, inHg, cin;   // global first rows, global input rows (image), input channels
-    int stride, mode, w0, b0;     // conv: stride 1 / 2, mode 0 = ReLU, 1 = + residual; weight / bias offsets
-    int w1, b1, w2, b2;           // tail: mid (w0 b0), out (w1 b1), head without its Rc column (w2 b2)
+    int inW, inH, inY0, inRows;     // inH: rows of the whole level (zero padding there, as torch); inRows: rows the texture holds
+    int outW, outRows, outY0, stride;
+    int residual, keep0, keep1, pad;   // pk_out: share of the change x 1000, log of the widest kernel x 1000; keep: global rows of M and U this strip owns
 } pk;
-const int CH = 18;
+bool tap(ivec2 o, int dx, int dy, out ivec2 u) {
+    int gy = (o.y + pk.outY0) * pk.stride + dy;
+    u = ivec2(o.x * pk.stride + dx, clamp(gy - pk.inY0, 0, pk.inRows - 1));
+    return u.x >= 0 && u.x < pk.inW && gy >= 0 && gy < pk.inH;
+}

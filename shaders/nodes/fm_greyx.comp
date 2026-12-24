@@ -14,7 +14,7 @@ vec4 quadAt(ivec2 q) { return norm(texelFetch(quads, q, 0)); }
 layout(binding = 0) uniform sampler2DArray quads;
 vec4 quadAt(ivec2 q) { return norm(texelFetch(quads, ivec3(q, pc.oh), 0)) / pc.gain; }
 #endif
-layout(binding = 1, rgba32f) writeonly uniform image2D tmp;
+layout(binding = 1, rgba16f) writeonly uniform image2D tmp;
 vec2 colAt(int x, int qy) { x = mirrorFir(x, pc.W); vec4 q = quadAt(ivec2(x >> 1, qy)); return (x & 1) == 0 ? q.xz : q.yw; }   // both rows of one column
 void main() {
     ivec2 o = ivec2(gl_GlobalInvocationID.xy), q = ivec2(o.x, o.y + (pc.sy >> 1) - 3);

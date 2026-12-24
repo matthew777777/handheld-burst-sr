@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// D112 selector : the super-resolving merge o loses the checker / zipper patterns it has beyond
+// D112 selector: the super-resolving merge o loses the checker / zipper patterns it has beyond
 // the clean candidate C, and is replaced by C (plus o's fine detail) where the network says so. A strip of output rows y0 .. y0 + rows
 // (multiples of 2) at 1x; all evidence on the quad grid.
 layout(push_constant) uniform P {

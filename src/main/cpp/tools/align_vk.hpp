@@ -3,16 +3,19 @@
 // per-tile solves (chain choice, camera motion D45, consensus D43) stay on the CPU in double, as in the C++ twin.
 #pragma once
 #include "../framework/fatal.hpp"
+#include <functional>
 #include <cstdio>
 #include <cmath>
 #include <optional>
 #include <future>
 #include <cstdlib>
 #include "../cpu/align.hpp"
+#include "../cpu/global_motion.hpp"
 #include "gpu.hpp"
 
 #include <chrono>
 #include <map>
+#include <memory>
 
 namespace mfsrv2 {
 
@@ -72,8 +75,8 @@ public:
     }
 
     // RAW in: the grey is filtered on the GPU (N1 + N7); needs raw to be set
-    void reference(const uint16_t* data, const Raw& r) { uploadRaw(data, r), reference(*rawBuf); }
-    cpu::FrameFlow frame(const uint16_t* data, const Raw& r) { return uploadRaw(data, r), frame(*rawBuf); }
+    void reference(const uint16_t* data, const Raw& r) { uploadRaw(data, r), whole(data, r, wholeRef), reference(*rawBuf); }
+    cpu::FrameFlow frame(const uint16_t* data, const Raw& r) { return uploadRaw(data, r), whole(data, r, wholeMov), frame(*rawBuf); }
 
     void reference(Buffer& grey) {
         if (fast && !L[0].inv)
@@ -109,6 +112,7 @@ public:
         }
         if (half) p = fine(), til("tiles", "fa_tiles", {tx(L[1].iref), tx(L[1].inv), hSums.get(), tx(igrey)}, p);
         if (fast && o.cameraPrior) blur(L[1].iref, iblur[0]);
+        if (also && &grey == rawBuf.get()) alsoAt = 0, also(seq, grey, alsoAt++, 1.0f);
         submit();
         if (fast && wantsNoise()) for (auto& v : L) v.inv.reset();      // the noise map is summed up per tile now
         if (qcom && !(sadScale > 0)) probe();
@@ -143,35 +147,29 @@ public:
                 nz[2 * (size_t)i] = (float)(n / fineCount(i)), nz[2 * (size_t)i + 1] = (float)std::max(e[0] + e[2] - n, 0.0);
             }
             hNoise->upload(nz.data(), nz.size() * 4), s2h = nz;
+            if (const char* d = std::getenv("MFSRV2_ENERGY_DUMP"))                     // checks: gradient energy per tile, full size and half size
+                if (FILE* f = std::fopen(d, "wb")) {
+                    for (size_t i = 0; i < nz.size() / 2; ++i) { const float e[4] = {s2[2 * i], s2[2 * i + 1], nz[2 * i], nz[2 * i + 1]}; std::fwrite(e, 4, 4, f); }
+                    std::fclose(f);
+                }
         }
         A = cpu::precision(H0, total / ((double)L[0].h * L[0].w));
+        if (half && foldWanted()) folds();
     }
 
-    cpu::FrameFlow frame(Buffer& grey) { return frameImpl(grey, nullptr); }
-    cpu::FrameFlow frameImpl(Buffer& grey, std::optional<cpu::FrameFlow>* done) {
-        cpu::FrameFlow out;
-        if (fast && !L[0].imov) for (auto& v : L) v.imov = g.img(v.w, v.h, VK_FORMAT_R16_UNORM, "fa mov");
-        if (o.exposure) {
-            begin();
-            AlignPush p = push(0);
-            p.mode = 1;
-            if (fast) first(grey), til("tiles", "fa_tiles", {tx(L[0].iref), tx(L[0].iref), L[0].sums.get(), tx(igrey)}, p);
-            else til("tiles", "al_tiles", {&grey, L[0].nv.get(), L[0].sums.get()}, p);
-            submit();
-            if (done && pend.active) *done = resolve();         // the previous frame, while its level 1 is still there
-            Clock c(cpuMs), c2(sect["cpu gain"]);
-            std::vector<double> m = means(0), q;
-            for (size_t i = 0; i < m.size(); ++i) if (refMean[i] > 0 && m[i] > 0) q.push_back(m[i] / refMean[i]);
-            out.gain = q.size() >= 4 ? cpu::median(q) : 1.0;
-        }
-        if (done && pend.active) *done = resolve();             // no exposure step: finish it here
-        begin();
+    double exposure() {                                         // median ratio of the tile means to the reference's
+        Clock c(cpuMs), c2(sect["cpu gain"]);
+        std::vector<double> m = means(0), q;
+        for (size_t i = 0; i < m.size(); ++i) if (refMean[i] > 0 && m[i] > 0) q.push_back(m[i] / refMean[i]);
+        return q.size() >= 4 ? cpu::median(q) : 1.0;
+    }
+    void record(Buffer& grey, const cpu::FrameFlow& out) {      // everything on the GPU after the exposure gain
         AlignPush p = push(0);
         p.gain = (float)out.gain;
-        if (fast && !o.exposure) first(grey);
         if (fast) second(grey, L[0].imov, (float)out.gain), pyramid(&Level::imov);
         else pix("map", "al_map", {&grey, L[0].mov.get()}, p), pyramid(&Level::mov);
         if (q8) for (int l = qMin; l < cpu::kLevels; ++l) pix("pyramid", "fa_to8", {tx(L[l].imov), st(L[l].m8)}, push(l));
+        if (also && &grey == rawBuf.get()) also(seq, grey, alsoAt++, (float)out.gain);
         match(0, o.dual ? 1 : 4);
         if (o.dual) match(1, 4);
         const Level& Q = L[half ? 1 : 0];                       // the image of the finest step
@@ -183,12 +181,19 @@ public:
             else til("ica", "al_ica", {L[0].ref.get(), grad.get(), L[0].mov.get(), L[0].u[c].get(), v[c].get(), L[0].u[0].get()}, p, false);
         }
         seq.barrier();
+        if (half && lastSteps() > 0) {                          // D120: the half-size solve leans to its own pixel grid; correct on the full-size image
+            p = push(0), p.mode = lastSteps(), p.f = lastBlocks();
+            for (int c = 0; c < (o.dual ? 2 : 1); ++c)
+                p.r = c, til("last", small() ? "fa_last" : "fa_last_s", {tx(L[0].iref), tx(L[0].imov), L[0].u[c].get(), v[c].get(), L[0].u[0].get()}, p, false);
+            seq.barrier();
+        }
         p = push(0), p.r = 1;
         AlignPush pr = fine();
         pr.f = std::getenv("MFSRV2_RES_SUB") ? std::max(std::atoi(std::getenv("MFSRV2_RES_SUB")), 1) : alignSub();
         if (o.dual && fast) til("residual", small() ? "fa_residual8" : "fa_residual", {tx(Q.iref), tx(Q.imov), v[1].get(), v[0].get(), res.get(), L[0].u[1].get(), L[0].u[0].get()}, pr);
         else if (o.dual) til("residual", "al_residual", {L[0].ref.get(), L[0].mov.get(), v[1].get(), v[0].get(), res.get(), L[0].u[1].get(), L[0].u[0].get()}, p);
-        submit();
+    }
+    void chains(cpu::FrameFlow& out) {                          // read back, choose between the two chains
         {
             Clock c(cpuMs), c2(sect["cpu chain"]);
             out.bm = ints(*L[0].u[0]), out.ica = vecs(*v[0]);
@@ -212,14 +217,81 @@ public:
             }
             out.flow = out.ica;
         }
-        if (o.cameraPrior && done) {                            // the fit on a CPU thread while the next frame starts on the GPU
+    }
+    // The .ica of several moving frames (RAW) against the current reference in two submissions instead of two per frame; same results.
+    std::vector<cpu::FrameFlow> icaBatch(const uint16_t* data, size_t step, int n, const Raw& r) {
+        std::vector<cpu::FrameFlow> out((size_t)n);
+        if (!fast || !o.exposure || n < 2) {
+            for (int k = 0; k < n; ++k) out[(size_t)k] = frame(data + (size_t)k * step, r);
+            return out;
+        }
+        if (!L[0].imov) for (auto& v : L) v.imov = g.img(v.w, v.h, VK_FORMAT_R16_UNORM, "fa mov");
+        const size_t t = tilesOf();
+        while (own.size() < (size_t)n) {
+            Own a;
+            a.raw = g.buf((size_t)L[0].h * L[0].w / 2, "fa raw"), a.grey = g.img(L[0].w, L[0].h, VK_FORMAT_R16_UNORM, "fa grey"), a.sums = g.buf(6 * t, "al sums"), a.res = g.buf(2 * t, "al res");
+            for (int c = 0; c < 2; ++c) a.u[c] = g.buf(2 * t, "al u"), a.v[c] = g.buf(2 * t, "al v");
+            own.push_back(std::move(a));
+        }
+        auto swap = [&](Own& a) {                               // the members the passes are recorded with
+            std::swap(a.raw, rawBuf), std::swap(a.grey, igrey), std::swap(a.sums, L[0].sums), std::swap(a.res, res);
+            for (int c = 0; c < 2; ++c) std::swap(a.u[c], L[0].u[c]), std::swap(a.v[c], v[c]);
+        };
+        begin();
+        for (int k = 0; k < n; ++k) {
+            swap(own[(size_t)k]);
+            uploadRaw(data + (size_t)k * step, r);
+            AlignPush p = push(0);
+            p.mode = 1;
+            first(*rawBuf), til("tiles", "fa_tiles", {tx(L[0].iref), tx(L[0].iref), L[0].sums.get(), tx(igrey)}, p);
+            swap(own[(size_t)k]);
+        }
+        submit();
+        begin();
+        for (int k = 0; k < n; ++k) {
+            swap(own[(size_t)k]);
+            out[(size_t)k].gain = exposure(), record(*rawBuf, out[(size_t)k]);
+            swap(own[(size_t)k]);
+        }
+        submit();
+        for (int k = 0; k < n; ++k) swap(own[(size_t)k]), chains(out[(size_t)k]), swap(own[(size_t)k]);
+        return out;
+    }
+    cpu::FrameFlow frame(Buffer& grey) { return frameImpl(grey, nullptr); }
+    // Records more work on the RAW frame that is on the GPU anyway (the tracker's brightness images): 0 = reference, then the moving frames in order.
+    std::function<void(Sequence&, Buffer& raw, int frame, float gain)> also;
+    int alsoAt = 0;
+    bool icaOnly = false;                                       // the caller reads .ica alone: no camera motion, no consensus
+    cpu::FrameFlow frameImpl(Buffer& grey, std::optional<cpu::FrameFlow>* done, const uint16_t* next = nullptr) {
+        cpu::FrameFlow out;
+        if (done && pend.active) swapMov(), movKept = true;     // the pending frame's pictures stay until its camera motion is there
+        if (fast && !L[0].imov) for (auto& v : L) v.imov = g.img(v.w, v.h, VK_FORMAT_R16_UNORM, "fa mov");
+        if (o.exposure) {
+            begin();
+            AlignPush p = push(0);
+            p.mode = 1;
+            if (fast) first(grey), til("tiles", "fa_tiles", {tx(L[0].iref), tx(L[0].iref), L[0].sums.get(), tx(igrey)}, p);
+            else til("tiles", "al_tiles", {&grey, L[0].nv.get(), L[0].sums.get()}, p);
+            submit();
+            out.gain = exposure();
+        }
+        begin();
+        if (fast && !o.exposure) first(grey);
+        record(grey, out);
+        start();
+        if (next) prepare(next, rawInfo);                       // the next frame's data while the GPU works
+        finishWait();
+        chains(out);
+        if (icaOnly) return out;
+        if (o.cameraPrior && done) {                            // the fit on a CPU thread while the GPU matches the next frame
+            if (pend.active) *done = resolve();                 // before the fit starts: both use cam and factor
             pend.out = out, pend.active = true;
-            pend.m = std::async(std::launch::async, [this, f = out.flow] { Clock c2(sect["cpu affine (thread)"]); return model(f); });
+            pend.m = std::async(std::launch::async, [this, f = out.flow, w = std::move(wholeMov), gain = out.gain] { Clock c2(sect["cpu affine (thread)"]); return model(f, w, gain); });
             return {};
         }
         if (o.cameraPrior) {
             cpu::Grid<cpu::V2> m;
-            { Clock c(cpuMs), c2(sect["cpu affine"]); m = model(out.flow); }
+            { Clock c(cpuMs), c2(sect["cpu affine"]); m = model(out.flow, wholeMov, out.gain); }
             prior(out, m);
         }
         Clock c(cpuMs);
@@ -227,10 +299,12 @@ public:
         return out;
     }
     // Overlap (speed, same results): frameOverlap(n) returns frame n - 1's flow (none for the first); flush() returns the last one.
-    std::optional<cpu::FrameFlow> frameOverlap(const uint16_t* data, const Raw& r) {
+    // next: the frame of the following call (null: none), read while the GPU matches this one.
+    std::optional<cpu::FrameFlow> frameOverlap(const uint16_t* data, const Raw& r, const uint16_t* next) {
         std::optional<cpu::FrameFlow> done;
-        uploadRaw(data, r);
-        frameImpl(*rawBuf, &done);
+        if (ready != data) prepare(data, r);
+        std::swap(rawBuf, rawNext), wholeMov = std::move(wholeNext), ready = nullptr;
+        frameImpl(*rawBuf, &done, next);
         return done;
     }
     std::optional<cpu::FrameFlow> flush() { return pend.active ? std::optional<cpu::FrameFlow>(resolve()) : std::nullopt; }
@@ -239,9 +313,26 @@ private:
     struct Pending { cpu::FrameFlow out; std::future<cpu::Grid<cpu::V2>> m; bool active = false; };
     cpu::Grid<cpu::V2> cam;                                   // D101: camera motion of the frame being decided
     std::unique_ptr<Buffer> vCam, resGrain;
+    struct Own { std::unique_ptr<Buffer> raw, sums, res, u[2], v[2]; std::unique_ptr<Image> grey; };
+    std::vector<Own> own;                                     // icaBatch: what each frame needs for itself
     cpu::Grid<double> voteW, factor;                          // D98: vote weights (reference only), residual factor of the frame being decided
-    cpu::Grid<cpu::V2> model(const cpu::Grid<cpu::V2>& f) {    // D45 camera motion, D98 local motion where enough tiles agree
+    // D128: sums over 4 x 4 .. 32 x 32 raw px, for the camera motion measured on the whole picture (RAW frames only)
+    std::shared_ptr<const cpu::GmPyramid> wholeRef, wholeMov;
+    static constexpr int kWholeMin = 768;                       // smaller pictures (tests, crops) have too few 32 px sums for the first shift
+    static bool wholeWanted() { const char* e = std::getenv("MFSRV2_WHOLE"); return !e || std::atoi(e); }
+    void whole(const uint16_t* data, const Raw& r, std::shared_ptr<const cpu::GmPyramid>& to) {
+        if (!o.cameraPrior || !wholeWanted() || std::min(L[0].h, L[0].w) < kWholeMin) return;
+        Clock c(sect["cpu whole sums"]);
+        to = std::make_shared<cpu::GmPyramid>(cpu::gmPyramid(data, L[0].h, L[0].w, r.black));
+    }
+    cpu::Grid<cpu::V2> model(const cpu::Grid<cpu::V2>& f, const std::shared_ptr<const cpu::GmPyramid>& mov, double gain) {    // D45 camera motion, D98 local motion where enough tiles agree
         cpu::Grid<cpu::V2> m = cpu::globalAffine(f, A);
+        if (wholeRef && mov) {
+            double cost[2] = {};
+            Clock c(sect["cpu whole motion (thread)"]);
+            const bool took = cpu::globalMotion(*wholeRef, *mov, (float)(1 / gain), L[0].n, L[0].h, L[0].w, m, cost);
+            if (std::getenv("MFSRV2_ALIGN_STATS")) say("align whole picture: cost %.4f, tile fit %.4f -> %s, centre %.2f %.2f\n", cost[0], cost[1], took ? "whole picture" : "tile fit", m.at(m.ny / 2, m.nx / 2).x, m.at(m.ny / 2, m.nx / 2).y);
+        }
         cam = m;
         if (!o.localPrior) { factor = {}; return m; }
         if (voteW.v.empty()) voteW = cpu::voteWeight(A);
@@ -249,7 +340,24 @@ private:
         return m;
     }
     Pending pend;
-    cpu::FrameFlow resolve() {                                // finish the pending frame: its moving level 1 is still in L[1].imov
+    std::unique_ptr<Image> movOld[cpu::kLevels];                                 // the pending frame's levels once the next frame has started
+    bool movKept = false;
+    void swapMov() { for (int l = 0; l < cpu::kLevels; ++l) std::swap(L[l].imov, movOld[l]); }
+    std::unique_ptr<Buffer> rawNext;
+    std::shared_ptr<const cpu::GmPyramid> wholeNext;
+    const uint16_t* ready = nullptr;                          // the frame in rawNext, wholeNext
+    void prepare(const uint16_t* data, const Raw& r) {
+        uploadRaw(data, r, rawNext), whole(data, r, wholeNext), ready = data;
+    }
+    cpu::FrameFlow resolve() {                                // finish the pending frame on its own pictures
+        const bool kept = movKept;
+        if (kept) swapMov();
+        cpu::FrameFlow out = resolveHere();
+        if (kept) swapMov();
+        movKept = false;
+        return out;
+    }
+    cpu::FrameFlow resolveHere() {
         cpu::Grid<cpu::V2> m;
         { Clock c(cpuMs), c2(sect["wait affine"]); m = pend.m.get(); }
         cpu::FrameFlow out = std::move(pend.out);
@@ -275,18 +383,21 @@ private:
         auto off = [&](size_t i) { return std::hypot(out.flow.v[i].x - cam.v[i].x, out.flow.v[i].y - cam.v[i].y) > cpu::kGrainJump; };
         bool any = !fast;                                  // no tile away from the camera motion: nothing to decide
         for (size_t i = 0; i < m.v.size() && !any; ++i) any = far(i) || (grain && off(i));
-        if (!any) return;
+        if (any) decide(out, m, far, off, grain);
+        if (!fold.empty()) refold(out, m);
+    }
+    template <class Far, class Off> void decide(cpu::FrameFlow& out, const cpu::Grid<cpu::V2>& m, const Far& far, const Off& off, bool grain) {
         begin();
         if (fast) {
             if (!iblur[1]) iblur[1] = g.img(L[1].w, L[1].h, VK_FORMAT_R16_UNORM, "fa blur");
             blur(L[1].imov, iblur[1]);
             AlignPush q = push(0);               // the tiles and vectors of level 0 on the half-size image
             q.W = L[1].w, q.H = L[1].h, q.n = L[0].n / 2, q.mode = 1;
-            til("residual", small() ? "fa_residual8" : "fa_residual", {tx(iblur[0]), tx(iblur[1]), v[0].get(), v[1].get(), res.get(), L[0].u[1].get(), L[0].u[0].get()}, q);
+            lis(0, "residual", small() ? "fa_residual8" : "fa_residual", {tx(iblur[0]), tx(iblur[1]), v[0].get(), v[1].get(), res.get(), L[0].u[1].get(), L[0].u[0].get()}, q, far);
             if (grain) {                         // D101: the same on the unblurred half-size images, own vector against the camera motion
                 if (!vCam) vCam = g.buf(2 * cam.v.size(), "al camera"), resGrain = g.buf(2 * cam.v.size(), "al grain residual");
                 put(*vCam, cam);
-                til("residual", small() ? "fa_residual8" : "fa_residual", {tx(L[1].iref), tx(L[1].imov), v[0].get(), vCam.get(), resGrain.get(), L[0].u[1].get(), L[0].u[0].get()}, q);
+                lis(1, "residual", small() ? "fa_residual8" : "fa_residual", {tx(L[1].iref), tx(L[1].imov), v[0].get(), vCam.get(), resGrain.get(), L[0].u[1].get(), L[0].u[0].get()}, q, off);
             }
         } else {
             blur(*L[0].mov, *blurMov);
@@ -296,8 +407,13 @@ private:
         Clock c(cpuMs);
         std::vector<float> r = get(*res), rs = grain ? get(*resGrain) : std::vector<float>();
         for (size_t i = 0; i < m.v.size(); ++i)
-            if (grain && off(i) && rs[2 * i + 1] < o.grainOdds * rs[2 * i]) out.flow.v[i] = cam.v[i];
-            else if (far(i) && r[2 * i + 1] < (factor.v.empty() ? 1.0 : factor.v[i]) * r[2 * i]) out.flow.v[i] = m.v[i];
+        {
+            // D128: a tile tried many places, so in noise its own vector always fits a little better. It must win by more than noise gives.
+            // Only against a camera motion checked on the whole picture.
+            const double n = half && wholeRef ? (double)fineCount((int)i) * 2 * s2h[2 * i] : 0, sd = std::sqrt(n);
+            if (grain && off(i) && rs[2 * i + 1] < o.grainOdds * rs[2 * i] + kOwnGrain * sd) out.flow.v[i] = cam.v[i];
+            else if (far(i) && r[2 * i + 1] < (factor.v.empty() ? 1.0 : factor.v[i]) * r[2 * i] + kOwn * sd) out.flow.v[i] = m.v[i];
+        }
     }
     using Buf = std::unique_ptr<Buffer>;
     using Tex = std::unique_ptr<Image>;
@@ -320,12 +436,13 @@ private:
     Buf rawBuf;
     Raw rawInfo{};
 
-    void uploadRaw(const uint16_t* data, const Raw& r) {
+    void uploadRaw(const uint16_t* data, const Raw& r) { uploadRaw(data, r, rawBuf); }
+    void uploadRaw(const uint16_t* data, const Raw& r, Buf& to) {
         Clock w(sect["upload raw"]);
         const size_t bytes = (size_t)L[0].h * L[0].w * 2;
-        if (!rawBuf) rawBuf = g.buf(bytes / 4, "fa raw");
+        if (!to) to = g.buf(bytes / 4, "fa raw");
         rawInfo = r;
-        rawBuf->upload(data, bytes);
+        to->upload(data, bytes);
     }
     // Grey of a frame in two steps: first() -> igrey (RAW: FIR along x; given grey: a copy), from which the exposure gain is
     // measured; second() -> the level-0 texture divided by that gain (RAW: FIR along y).
@@ -355,6 +472,8 @@ private:
     // 8 x 8 tiles in one subgroup of 16 threads or more (fa_ica8, fa_residual8): the time went into the barriers of the 64-thread groups
     bool small() const { return half && L[0].n == 16 && g.ctx.caps().subgroupArith && g.ctx.caps().subgroupSize >= 16 && !std::getenv("MFSRV2_NO_SMALL"); }
     static bool halfWanted() { const char* e = std::getenv("MFSRV2_ALIGN_HALF"); return !e || std::atoi(e); }              // D119, 0 = full size
+    static int lastSteps() { static const char* e = std::getenv("MFSRV2_LAST"); return e ? std::atoi(e) : 1; }             // D120, 0 = off
+    static int lastBlocks() { static const char* e = std::getenv("MFSRV2_LAST_BLOCKS"); return e ? std::atoi(e) : 4; }     // of the four 2 x 2 blocks per thread
     static double kHalfSigma() { static const double v = std::getenv("MFSRV2_HALF_SIGMA") ? std::atof(std::getenv("MFSRV2_HALF_SIGMA")) : 1; return v; }
     // Level 1 with another blur: variance gain and squared autocorrelation of its noise (half-band * Gaussian * 2-tap box, every second pixel)
     void halfNoise() {
@@ -373,6 +492,65 @@ private:
     }
     int fineCount(int i) const { const Level& q = L[half ? 1 : 0]; return cpu::tileRect(i / L[0].nx, i % L[0].nx, half ? L[0].n / 2 : L[0].n, q.h, q.w).count(); }
     cpu::Grid<cpu::M2> H0, A;
+    // D123: a fine pattern that the half-size image has lost (or folded) gives a confident wrong match there. Such tiles, known from the reference
+    // alone (share of the gradient energy that is left at half size), do not vote on the camera motion, and are decided on the full-size image.
+    static float env(const char* n, float v) { const char* e = std::getenv(n); return e ? (float)std::atof(e) : v; }
+    const float kFoldLo = env("MFSRV2_FOLD_LO", 0.1f), kFoldHi = env("MFSRV2_FOLD_HI", 0.25f), kFoldSnr = 1.0f, kFoldLook = env("MFSRV2_FOLD_LOOK", 0.4f);
+    const float kOwn = env("MFSRV2_OWN", 2.0f), kOwnGrain = env("MFSRV2_OWN_GRAIN", 2.0f);   // D128: in standard deviations of a tile's summed noise
+    static bool foldWanted() { const char* e = std::getenv("MFSRV2_FOLD"); return !e || std::atoi(e); }
+    static double foldOdds() { static const double v = std::getenv("MFSRV2_FOLD_ODDS") ? std::atof(std::getenv("MFSRV2_FOLD_ODDS")) : 1.0; return v; }
+    static double foldFar() { static const double v = env("MFSRV2_FOLD_FAR", 0.3f); return v; }   // nearer: the same match, the tile's own vector stays
+    std::vector<uint8_t> fold;
+    Buf foldA, foldB;                                          // two int vectors per tile, different where the tile is a fold (the shaders skip equal ones)
+    void folds() {
+        const size_t n = tilesOf();
+        fold.assign(n, 0);
+        std::vector<int32_t> a(2 * n, 0);
+        int count = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float e0 = s2[2 * i + 1], left = s2h[2 * i + 1] / std::max(e0, 1e-20f), px = (float)cpu::tileRect((int)i / L[0].nx, (int)i % L[0].nx, L[0].n, L[0].h, L[0].w).count();
+            const double w = std::min(std::max((left - kFoldLo) / (kFoldHi - kFoldLo), 1e-3f), 1.0f);
+            A.v[i] = {A.v[i].xx * w, A.v[i].xy * w, A.v[i].yy * w};
+            if (left < kFoldLook && e0 > kFoldSnr * px * s2[2 * i]) fold[i] = 1, ++count;
+        }
+        if (std::getenv("MFSRV2_ALIGN_STATS")) say("align: %d of %d tiles hold a pattern too fine for the half-size image\n", count, (int)n);
+        if (!count) { fold.clear(); return; }
+        if (!foldA) foldA = g.buf(2 * n, "al fold"), foldB = g.buf(2 * n, "al fold");
+        foldA->upload(a.data(), a.size() * 4);
+    }
+    void refold(cpu::FrameFlow& out, const cpu::Grid<cpu::V2>& m) {   // the camera / local motion corrected on the full-size image against the tile's own vector
+        const size_t n = m.v.size();
+        std::vector<int32_t> on(2 * n, 0);
+        std::vector<uint8_t> ask(n, 0);
+        bool any = false;
+        for (size_t i = 0; i < n; ++i)                          // a vector close to that motion already is settled
+            if (fold[i] && std::hypot(out.flow.v[i].x - m.v[i].x, out.flow.v[i].y - m.v[i].y) > foldFar()) ask[i] = 1, on[2 * i] = 1, any = true;
+        if (!any) return;
+        foldB->upload(on.data(), on.size() * 4);
+        cpu::Grid<cpu::V2> h = m;
+        for (auto& x : h.v) x = {0.5 * x.x, 0.5 * x.y};
+        { Clock c(cpuMs); put(*v[0], out.flow), put(*v[1], h); }
+        begin();
+        AlignPush p = push(0);
+        p.mode = 3, p.f = 4, p.r = 1;
+        lis(0, "fold", small() ? "fa_last" : "fa_last_s", {tx(L[0].iref), tx(L[0].imov), foldB.get(), v[1].get(), foldA.get()}, p, [&](size_t i) { return ask[i] != 0; });
+        submit();
+        cpu::Grid<cpu::V2> c = vecs(*v[1]);
+        for (size_t i = 0; i < c.v.size(); ++i) {
+            c.v[i] = {2 * c.v[i].x, 2 * c.v[i].y};
+            if (!ask[i] || !(std::hypot(c.v[i].x - m.v[i].x, c.v[i].y - m.v[i].y) <= 1.0)) c.v[i] = m.v[i];   // a correction, not a new match
+        }
+        put(*v[1], c);
+        begin();
+        p = push(0), p.f = 1;
+        lis(0, "fold", "fa_residual", {tx(L[0].iref), tx(L[0].imov), v[0].get(), v[1].get(), res.get(), foldA.get(), foldB.get()}, p, [&](size_t i) { return ask[i] != 0; });
+        submit();
+        const std::vector<float> r = get(*res);
+        int took = 0;
+        for (size_t i = 0; i < c.v.size(); ++i)
+            if (ask[i] && std::hypot(c.v[i].x - out.flow.v[i].x, c.v[i].y - out.flow.v[i].y) > foldFar() && r[2 * i] >= foldOdds() * r[2 * i + 1]) out.flow.v[i] = c.v[i], ++took;
+        if (std::getenv("MFSRV2_ALIGN_STATS")) say("align folds: %d tiles take the camera motion\n", took);
+    }
 
     bool wantsNoise() const { return o.noiseGate || o.cameraPrior || o.consensus; }
     // D96: sample step of the finest ICA and chain residual (fine motion re-solves per 4 x 4 block at full resolution afterwards)
@@ -384,9 +562,11 @@ private:
         return p;
     }
     void begin() { seq.begin(); }
-    void submit() {
+    void submit() { start(), finishWait(); }
+    void start() { seq.end(), seq.submit(); }
+    void finishWait() {
         Clock w(sect["submit+wait"]);
-        seq.end(), seq.submitAndWait();
+        seq.wait();
         for (auto& [k, t] : seq.scopeTimes()) ms[k] += t;
     }
     void run(const char* scope, const char* sh, const std::vector<Res>& b, const AlignPush& p, int gx, int gy, bool barrier) {
@@ -396,6 +576,17 @@ private:
         if (barrier) seq.barrier();
     }
     void pix(const char* scope, const char* sh, const std::vector<Res>& b, const AlignPush& p) { run(scope, sh, b, p, (p.W + 7) / 8, (p.H + 7) / 8, true); }
+    // The tiles of a list only: shader sh + "_l" with the list as its last binding. Same results, the other tiles would return at once.
+    Buf listB[2];
+    template <class Want> void lis(int slot, const char* scope, const std::string& sh, std::vector<Res> b, AlignPush p, const Want& want) {
+        std::vector<int32_t> t;
+        for (size_t i = 0; i < tilesOf(); ++i) if (want(i)) t.push_back((int32_t)i);
+        if (t.empty()) return;
+        if (!listB[slot]) listB[slot] = g.buf(tilesOf(), "al tile list");
+        listB[slot]->upload(t.data(), t.size() * 4);
+        b.push_back(listB[slot].get()), p.PNX = (int)t.size();
+        run(scope, (sh + "_l").c_str(), b, p, std::min(p.PNX, 8192), (p.PNX + 8191) / 8192, true);
+    }
     void til(const char* scope, const char* sh, const std::vector<Res>& b, const AlignPush& p, bool barrier = true) { run(scope, sh, b, p, p.NX, p.NY, barrier); }
 
     void down(Buf Level::*i, int l, AlignPush p, int f) {
@@ -465,6 +656,8 @@ private:
                 std::vector<Res> b{tx(L[l].iref), tx(L[l].imov), prev, L[l].noise.get(), L[l].u[chain].get(), q.u[0].get(), near};
                 for (Res r : bmRes(l, false)) b.push_back(r);
                 til(name, qSep ? "fa_match_qcoms" : "fa_match_qcom", b, p);
+            } else if (fast && l && p.r == 1 && p.n == 16 && p.norm == 2 && p.PNX > 0 && o.noiseGate && !o.zeroEdge && small() && !std::getenv("MFSRV2_NO_MATCH16")) {
+                til(name, "fa_match16r1", {tx(I.iref), tx(I.imov), prev, L[l].noise.get(), L[l].u[chain].get(), q.u[0].get(), near}, p);   // same decisions, one subgroup per tile
             } else if (fast) til(name, hf && small() && p.r == 2 && !std::getenv("MFSRV2_NO_MATCH8") ? "fa_match8" : "fa_match", {tx(I.iref), tx(I.imov), prev, (hf ? hNoise : L[l].noise).get(), L[l].u[chain].get(), q.u[0].get(), near}, p);
             else til(name, "al_match", {L[l].ref.get(), L[l].mov.get(), prev, L[l].noise.get(), L[l].u[chain].get(), q.u[0].get(), near}, p);
         }

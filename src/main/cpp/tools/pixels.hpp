@@ -53,12 +53,12 @@ struct Pixels {
     // n values from `at` to float number `to` of a GPU buffer, and back
     void put(Buffer& b, size_t at, size_t n, size_t to = 0) const { put(b, &v[at], n, to); }
     static void put(Buffer& b, const uint16_t* s, size_t n, size_t to) {
-        if (float* m = static_cast<float*>(b.mapped())) { toFloat(m + to, s, n); return; }
+        if (float* m = static_cast<float*>(b.mapped())) { toFloat(m + to, s, n), b.wrote(to * 4, n * 4); return; }
         std::vector<float> t(n);
         toFloat(t.data(), s, n), b.upload(t.data(), n * 4, to * 4);
     }
     void get(Buffer& b, size_t at, size_t n, size_t from = 0) {
-        if (const float* m = static_cast<const float*>(b.mapped())) { toHalf(&v[at], m + from, n); return; }
+        if (const float* m = static_cast<const float*>(b.mapped())) { b.willRead(from * 4, n * 4), toHalf(&v[at], m + from, n); return; }
         std::vector<float> t(n);
         b.download(t.data(), n * 4, from * 4), toHalf(&v[at], t.data(), n);
     }

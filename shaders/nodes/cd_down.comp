@@ -7,8 +7,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #include "cd.glsl"
 layout(binding = 0) uniform sampler2D q0;
 layout(binding = 1) uniform sampler2D q1;
-layout(binding = 2, rgba32f) writeonly uniform image2D h0;
-layout(binding = 3, rgba32f) writeonly uniform image2D h1;
+layout(binding = 2, rgba16f) writeonly uniform image2D h0;
+layout(binding = 3, rgba16f) writeonly uniform image2D h1;
 void main() {
     ivec2 t = ivec2(gl_GlobalInvocationID.xy);
     if (t.x >= pc.W || t.y >= pc.rows) return;

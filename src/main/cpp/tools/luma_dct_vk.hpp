@@ -19,7 +19,7 @@ public:
     static constexpr float kThreshold = 2.5f, kWiener = 0.3f, kKernelShare = 0.9f, kKeep = 0.6f;
     double ms = 0;
     std::map<std::string, double> passMs;
-    // Noise spectrum of a flat merge kernel of std `sigma` raw px, log-linear in between.
+    // Noise spectrum of a flat merge kernel of std `sigma` raw px (bench/luma_dct_table.py), log-linear in between.
     static void spectrum(double sigma, int s, float out[8]) {
         static constexpr int N = 9;
         static constexpr double S[N] = {.15, .2, .25, .3, .4, .5, .65, .8, 1.0};

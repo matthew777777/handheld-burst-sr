@@ -10,4 +10,6 @@ Some ideas were noted while reading other open-source cameras and merges (Photon
 Handheld-Multi-Frame-Super-Resolution, MIT) and implemented independently; none of their code is included.
 
 The small networks (python/mfsrv2/select.bin, select2x.bin, scene_gate.*) were trained on synthetic bursts made from
-generated charts and the Kodak pictures (kodim01-24).
+generated charts and the Kodak pictures (kodim01-24). KernelNet (python/mfsrv2/kernelnet.bin) was trained on synthetic
+bursts made from pictures of the Open Images dataset, listed there as CC BY 2.0
+(https://storage.googleapis.com/openimages/web/index.html). No pictures are included here.

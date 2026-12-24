@@ -5,11 +5,19 @@ layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
 layout(binding = 0) uniform sampler2DArray quads;
 layout(binding = 1) uniform sampler2DArray om;                          // linear
 layout(binding = 2) uniform usampler2D r;                               // four pixels per texel, four 8-bit r each (fm_rfinal.comp)
+#ifdef FLOW_BUF
 layout(std430, binding = 3) readonly buffer D_ { vec4 flow[]; };        // per moving frame: NX * NY tiles
+#else
+layout(binding = 3) uniform sampler2DArray blkT;                  // block motion (x, y, span, w), one layer per frame of the batch
+#endif
 layout(std430, binding = 4) readonly buffer I { vec4 info[]; };         // per layer: frame index, first quad row, rows, 1 / gain
 layout(std430, binding = 5) buffer E { uint A[]; };                     // per output pixel three words: num.rgb den.rgb in FP16 (D117)
 #ifdef LONG_FRAMES
 layout(std430, binding = 6) buffer C_ { float Rc[]; };                  // sum of r (fm_rfinal.glsl): a frame of other exposure adds its D72 factor
+#endif
+#ifdef NET                                                              // D122: KernelNet
+layout(binding = NET) uniform sampler2D netM;                           // whole image, half resolution
+#include "pk_m.glsl"
 #endif
 #include "fm_window.glsl"
 #ifndef KW_MOVE
@@ -25,19 +33,28 @@ void pixel(ivec2 u, out vec3 num, out vec3 den) {
     ivec2 at = p;
     p.y += pc.oy;
     ivec2 t = min(p / pc.T, ivec2(pc.NX, pc.NY) - 1);
-    int tile = t.y * pc.NX + t.x;
     vec2 one = 1.0 / vec2(textureSize(om, 0).xy);
+#ifdef NET
+    vec3 net = netAt(p, o);
+#endif
     vec4 ws = unpackUnorm4x8(perQuad() ? texelFetch(r, at >> 1, 0).x : texelFetch(r, ivec2(at.x >> 2, at.y), 0)[at.x & 3]);
     for (int k = 0; k < pc.ry; ++k) {
         float w = ws[k];
         if (w <= 0.0) continue;
         vec4 f = info[k];
-        vec4 fl = flow[int(f.x) * pc.NX * pc.NY + tile];
+#ifdef FLOW_BUF
+        vec4 fl = flow[int(f.x) * pc.NX * pc.NY + t.y * pc.NX + t.x];
+#else
+        vec4 fl = texelFetch(blkT, ivec3(t, k), 0);
+#endif
         vec2 v = o + fl.xy, rn = floor(v + 0.5);
         ivec2 c = p + ivec2(rn), odd = c & 1, q = (c - 1) >> 1;         // centre sample; first of the 2x2 quads
         // covariance at the sample position, clamped to the quad grid
         vec2 x = clamp((vec2(p) + v) * 0.5 - 0.25, vec2(0), vec2(N / 2 - 1));
         vec3 m = textureLod(om, vec3((x.x + 0.5) * one.x, (x.y - f.y + 0.5) * one.y, k), 0.0).xyz;
+#ifdef NET
+        m = netOmega(net, m);
+#endif
         vec3 inv = vec3(m.z, -2.0 * m.y, m.x) * (0.5 / (m.x * m.z - m.y * m.y));
         // D87: where the motion varies between tiles (span: wind, water, people) the registration is uncertain at the sub-pixel
         // scale; thin kernels then print the misplaced samples as a checker. Kernel scale x KW_MOVE there (variance x KW_MOVE^2).

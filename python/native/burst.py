@@ -35,6 +35,10 @@ def select_env(env, s):
         env.pop("MFSRV2_SELECT", None)
     else:
         env.setdefault("MFSRV2_SELECT", os.path.join(os.path.dirname(HERE), "mfsrv2", "select2x.bin" if s == 2 else "select.bin"))
+    # D122 / D125, KernelNet: on where weights exist for the scale (1x now). MFSRV2_NO_KERNELNET=1 = off, MFSRV2_KERNELNET = other weights.
+    net = os.path.join(os.path.dirname(HERE), "mfsrv2", "kernelnet2x.bin" if s == 2 else "kernelnet.bin")
+    if os.path.exists(net):
+        env.setdefault("MFSRV2_KERNELNET", net)
     return env
 
 

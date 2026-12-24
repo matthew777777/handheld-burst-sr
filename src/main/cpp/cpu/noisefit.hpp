@@ -114,6 +114,7 @@ inline void fitLine(const std::vector<double>& x, const std::vector<double>& y, 
         cxx = C / det, cxy = -B / det, cyy = A / det;
         a = cxx * t0.get() + cxy * t1.get(), b = cxy * t0.get() + cyy * t1.get();
         if (a < 0) a = 0, b = t1.get() / w.get();
+        else if (b < 0) b = 0, a = t0.get() / s00.get();   // D121: noise is never below zero in the dark: the line through the origin
     };
     for (int it = 0; it < 5; ++it) {
         wls(keep);
@@ -305,6 +306,7 @@ inline NoiseFit fitTemporal(const std::vector<nf::Frame>& F, const std::vector<G
             if (det == 0) throw std::runtime_error("singular patch-level fit");
             double na = (A11 * t0 - A01 * t1) / det, nb2 = (A00 * t1 - A01 * t0) / det;
             if (na < 0) na = 0, nb2 = t1 / ws;
+            else if (nb2 < 0) nb2 = 0, na = t0 / A00;   // D121
             const bool done = std::abs(na - a) <= 1e-15 + 1e-6 * std::abs(a) && std::abs(nb2 - b) <= 1e-15 + 1e-6 * std::abs(b);
             a = na, b = nb2;
             if (done) break;

@@ -161,3 +161,12 @@ def test_resolve_learned_weights():   # D90
     assert r.source == "learned+burst" and np.allclose(r.a[1], 1.1 * a[1])                     # no burst precision -> learned
     far = noise.from_green(3 * a[1], 3 * b[1], strong, 300)
     assert noise.resolve(far, strong).source == "burst-fit (learned rejected)"
+
+
+def test_line_fit_never_negative_in_the_dark():
+    """D121: a two-tone chart gave b < 0 (noise below zero in the dark, then a NaN image); the fit is then the line through the origin."""
+    x = np.array([0.1, 0.2, 0.4, 0.6])
+    a, b, _, _ = noise._fit_line(x, 0.004 * x - 3e-4, np.full(4, 1e-4), "R")
+    assert b == 0.0 and a > 0.0
+    a, b, _, _ = noise._fit_line(x, 2e-4 * x + 1e-5, np.full(4, 1e-6), "R")
+    assert abs(a - 2e-4) < 1e-9 and abs(b - 1e-5) < 1e-9

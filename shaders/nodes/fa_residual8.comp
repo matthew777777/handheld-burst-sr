@@ -33,7 +33,7 @@ vec4 warp4(ivec2 p, vec2 v) {                                        // moving i
     return vec4(b.x, b.y, a.y, a.x);
 }
 void main() {
-    ivec2 t = ivec2(gl_WorkGroupID.xy);
+    TILE(t);
     int i = int(gl_LocalInvocationIndex), id = t.y * pc.NX + t.x;
     if (pc.mode == 0 && ua[2 * id] == ub[2 * id] && ua[2 * id + 1] == ub[2 * id + 1]) return;
     vec2 a = vec2(va[2 * id], va[2 * id + 1]), b = vec2(vb[2 * id], vb[2 * id + 1]);

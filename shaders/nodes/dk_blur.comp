@@ -1,6 +1,6 @@
 #version 450
 // SPDX-License-Identifier: Apache-2.0
-// D82: the 7-tap Gaussian B (sigma pc.sigma, replicate): dir 0: out = B_x(in); dir 1: out = src - B_y(in) (the next (I - B)^k Y).
+// D122: 7-tap Gaussian B (sigma pc.sigma, replicated edge). dir 0: out = B_x(in); dir 1: out = src - B_y(in).
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "dk.glsl"

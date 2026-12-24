@@ -28,7 +28,7 @@ std::vector<uint32_t> readSpv(const std::string& path) {
 }
 
 // ---------------------------------------------------------------- Buffer
-Buffer::Buffer(Context& ctx, size_t bytes, const char* name) : ctx_(ctx), bytes_(bytes), name_(name) {
+Buffer::Buffer(Context& ctx, size_t bytes, const char* name, bool cpuReads) : ctx_(ctx), bytes_(bytes), name_(name) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = bytes ? bytes : 4;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -38,7 +38,10 @@ Buffer::Buffer(Context& ctx, size_t bytes, const char* name) : ctx_(ctx), bytes_
     vkGetBufferMemoryRequirements(ctx.device(), buf_, &mr);
     // Prefer device-local + host-visible (unified memory), then host-visible coherent, then
     // device-local with staging.
-    uint32_t t = ctx.findMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+    // cpuReads: CPU-cached memory. Mali offers it only without coherence, so upload / download / Pixels sync the ranges they touch.
+    uint32_t t = cpuReads ? ctx.findMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : UINT32_MAX;
+    if (t == UINT32_MAX) t = ctx.findMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (t == UINT32_MAX)
@@ -49,7 +52,7 @@ Buffer::Buffer(Context& ctx, size_t bytes, const char* name) : ctx_(ctx), bytes_
     // a type the CPU can write is mapped for good, also where a texture shares the chunk
     block_ = ctx.memory().take(mr, t, ctx.hostVisible(t), name);
     MFSRV2_VK(vkBindBufferMemory(ctx.device(), buf_, block_.chunk->mem, block_.offset));
-    if (hostVisible) mapped_ = block_.host(), coherent_ = true;
+    if (hostVisible) mapped_ = block_.host(), coherent_ = ctx.hostCoherent(t);
 }
 
 Buffer::~Buffer() {
@@ -57,18 +60,30 @@ Buffer::~Buffer() {
     ctx_.memory().give(block_);
 }
 
+// Ranges are whole pages: the pool places every block on a page of its own, and no device asks for more than that.
+void Buffer::sync(size_t offset, size_t bytes, bool read) const {
+    if (!mapped_ || coherent_ || !bytes) return;
+    constexpr uint64_t kPage = 4096;
+    VkMappedMemoryRange m{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    m.memory = block_.chunk->mem;
+    const uint64_t a = (block_.offset + offset) / kPage * kPage, e = std::min((block_.offset + offset + bytes + kPage - 1) / kPage * kPage, block_.chunk->size);
+    m.offset = a, m.size = e == block_.chunk->size ? VK_WHOLE_SIZE : e - a;
+    if (read) MFSRV2_VK(vkInvalidateMappedMemoryRanges(ctx_.device(), 1, &m));
+    else MFSRV2_VK(vkFlushMappedMemoryRanges(ctx_.device(), 1, &m));
+}
+
 void Buffer::upload(const void* src, size_t bytes, size_t offset) {
-    if (mapped_) { std::memcpy(static_cast<char*>(mapped_) + offset, src, bytes); return; }
+    if (mapped_) { std::memcpy(static_cast<char*>(mapped_) + offset, src, bytes), wrote(offset, bytes); return; }
     staged(const_cast<void*>(src), bytes, offset, true);
 }
 
 void Buffer::download(void* dst, size_t bytes, size_t offset) {
-    if (mapped_) { std::memcpy(dst, static_cast<char*>(mapped_) + offset, bytes); return; }
+    if (mapped_) { willRead(offset, bytes), std::memcpy(dst, static_cast<char*>(mapped_) + offset, bytes); return; }
     staged(dst, bytes, offset, false);
 }
 
 void Buffer::fillZero() {
-    if (mapped_) { std::memset(mapped_, 0, bytes_); return; }
+    if (mapped_) { std::memset(mapped_, 0, bytes_), wrote(0, bytes_); return; }
     std::vector<char> z(bytes_, 0);
     staged(z.data(), bytes_, 0, true);
 }
@@ -398,13 +413,19 @@ void Sequence::end() {
     MFSRV2_VK(vkEndCommandBuffer(cmd_));
 }
 
-double Sequence::submitAndWait() {
-    auto t0 = std::chrono::steady_clock::now();
+double Sequence::submitAndWait() { return submit(), wait(); }
+
+void Sequence::submit() {
+    submitted_ = std::chrono::steady_clock::now();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
     MFSRV2_VK(vkResetFences(ctx_.device(), 1, &fence_));
     MFSRV2_VK(vkQueueSubmit(ctx_.queue(), 1, &si, fence_));
+}
+
+double Sequence::wait() {
+    const auto t0 = submitted_;
     MFSRV2_VK(vkWaitForFences(ctx_.device(), 1, &fence_, VK_TRUE, UINT64_MAX));
     if (ctx_.sliceMs() > 0) {  // learn the cost of every pipeline that had a scope of its own; the lowest recent value, since a
         auto t = scopeTimes(); // scope also contains whatever else ran on the GPU in between

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean candidate at strip pixel t, never below half the darkest same-colour RAW sample of the 3 x 3 window (dark dots beside glints).
+// Clean candidate at strip pixel t, never clearly below half the darkest same-colour RAW sample of the 3 x 3 window (dark dots beside glints).
+// D129: 'clearly' = 3 standard deviations of one sample. Without the margin (and with a floor at zero) noise alone lifted deep shadows, red and
+// blue (1 - 4 samples in the window) more than green (4 - 5): purple.
 vec3 cleanAt(ivec2 t) {
     int i = 3 * (t.y * pc.W + t.x), x0 = max(t.x - 1, 0), x1 = min(t.x + 1, pc.W - 1), ph = t.x & 1;
     uvec3 lo = uvec3(0xffffu);
@@ -15,5 +17,6 @@ vec3 cleanAt(ivec2 t) {
         lo[k] = min(lo[k], c), lo[n] = min(lo[n], s);
     }
     vec3 d = (vec3(lo) - pc.black) / (pc.white - pc.black);
-    return max(vec3(clean[i], clean[i + 1], clean[i + 2]), 0.5 * max(d, vec3(0)));
+    vec3 k = vec3(clean[i], clean[i + 1], clean[i + 2]);
+    return max(k, 0.5 * max(d, vec3(0)) - 3.0 * sqrt(max(pc.a * max(max(d, k), vec3(0)) + pc.b, vec3(1e-12))));
 }

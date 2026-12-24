@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// MFSRv2 framework: typed buffers, compute pipelines, recorded sequences with
+// MFSRv2 framework (M0 spike S1): typed buffers, compute pipelines, recorded sequences with
 // per-node GPU timestamps, and a Kompute-shaped Node<State>/Graph. Pattern-level mimicry of
 // PhotonCamera framework/kompute (KomputeNode, TensorPass, GpuTimings); no code copied.
 #pragma once
 
 #include "vk_context.hpp"
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <string>
@@ -17,7 +18,7 @@ namespace mfsrv2 {
 // Mali/Adreno/Apple); otherwise device-local plus a staging copy on upload/download.
 class Buffer {
 public:
-    Buffer(Context& ctx, size_t bytes, const char* name = "");
+    Buffer(Context& ctx, size_t bytes, const char* name = "", bool cpuReads = false);   // cpuReads: results the CPU works on
     ~Buffer();
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -28,9 +29,13 @@ public:
     void upload(const void* src, size_t bytes, size_t offset = 0);
     void download(void* dst, size_t bytes, size_t offset = 0);
     void* mapped() const { return mapped_; }                  // null where the CPU cannot see the memory
+    // Around direct use of mapped(): before the CPU reads what the GPU wrote, after the CPU wrote.
+    void willRead(size_t offset, size_t bytes) const { sync(offset, bytes, true); }
+    void wrote(size_t offset, size_t bytes) const { sync(offset, bytes, false); }
     void fillZero();
 
 private:
+    void sync(size_t offset, size_t bytes, bool read) const;
     void staged(void* host, size_t bytes, size_t offset, bool up);
     Context& ctx_;
     VkBuffer buf_ = VK_NULL_HANDLE;
@@ -127,6 +132,9 @@ public:
     void end();
     // Submit what is left + wait for everything since begin(). Returns wall ms of submit->fence.
     double submitAndWait();
+    // The two halves of it: another sequence can be recorded, or the CPU can work, in between.
+    void submit();
+    double wait();
     // GPU ms per scope from the last submit (empty if timestamps unsupported).
     std::vector<std::pair<std::string, double>> scopeTimes() const;
     uint32_t dispatchCount() const { return dispatches_; }
@@ -136,6 +144,7 @@ private:
     Context& ctx_;
     void flush();          // submit the recorded part without waiting and go on in the next command buffer
     void open();
+    std::chrono::steady_clock::time_point submitted_;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> cmds_;
     uint32_t used_ = 0;

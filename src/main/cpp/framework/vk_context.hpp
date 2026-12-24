@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// MFSRv2 framework: minimal Kompute-shaped compute backend over plain Vulkan.
+// MFSRv2 framework (M0 spike S1): minimal Kompute-shaped compute backend over plain Vulkan.
 // Shapes mirror PhotonCamera's framework/kompute (ComputeContext / nodes / sequences /
 // GpuTimings) as an API pattern only; no PhotonCamera or Kompute code is copied.
 #pragma once
@@ -86,6 +86,7 @@ public:
                             VkMemoryPropertyFlags avoid = 0) const;
     MemoryPool& memory() { return *memory_; }
     bool hostVisible(uint32_t type) const;     // and coherent
+    bool hostCoherent(uint32_t type) const;
     // Atomic write (tmp + rename) keyed by vendor/device/driver/cache UUID.
     void savePipelineCache() const;
 
